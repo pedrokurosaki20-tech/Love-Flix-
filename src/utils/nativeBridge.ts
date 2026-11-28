@@ -7,9 +7,31 @@ export interface NativeCanal2Bounds {
   showFloatingControls: boolean;
 }
 
+export interface NativeStreamSubtitleTrack {
+  label: string;
+  lang: string;
+  src: string;
+}
+
+export interface NativeCapturedStreamDetail {
+  channel: 2 | 3;
+  sessionId: string;
+  streamUrl: string;
+  streamKind: 'hls' | 'mp4';
+  subtitles: NativeStreamSubtitleTrack[];
+  bumperStripped?: boolean;
+}
+
 export interface LoveFlixNativeBridge {
   isNativeApp?: () => boolean;
   openCanal2?: (
+    url: string,
+    audioPref: string,
+    introPlaying: boolean,
+    boundsJson: string
+  ) => void;
+  openNativeChannel?: (
+    channel: number,
     url: string,
     audioPref: string,
     introPlaying: boolean,
@@ -27,14 +49,19 @@ declare global {
   }
 }
 
-export function isAndroidNativeCanal2Available(): boolean {
+export function isAndroidNativeExternalChannelAvailable(): boolean {
   if (typeof window === 'undefined') return false;
   const bridge = window.LoveFlixNative;
   return Boolean(
     bridge &&
-      typeof bridge.openCanal2 === 'function' &&
+      (typeof bridge.openNativeChannel === 'function' ||
+        typeof bridge.openCanal2 === 'function') &&
       typeof bridge.closeCanal2 === 'function'
   );
+}
+
+export function isAndroidNativeCanal2Available(): boolean {
+  return isAndroidNativeExternalChannelAvailable();
 }
 
 export function computeNormalizedElementBounds(
@@ -81,12 +108,13 @@ export interface ResolvedCanal2StreamResponse {
   url: string | null;
 }
 
-export async function resolveCanal2DirectStream(params: {
+export async function resolveExternalChannelDirectStream(params: {
   mediaType: 'movie' | 'tv';
   id: number;
   imdbId?: string | null;
   season?: number;
   episode?: number;
+  channel: 2 | 3;
   audioPref: 'pt' | 'original';
   signal?: AbortSignal;
 }): Promise<ResolvedCanal2StreamResponse> {
@@ -95,7 +123,7 @@ export async function resolveCanal2DirectStream(params: {
     type: superCdnType,
     imdb: params.imdbId || '',
     tmdbId: String(params.id),
-    channel: '2',
+    channel: String(params.channel),
     audioPref: params.audioPref,
     mode: 'json',
   });
@@ -111,7 +139,7 @@ export async function resolveCanal2DirectStream(params: {
   });
 
   if (!res.ok) {
-    return { available: false, resolvedChannel: 2, url: null };
+    return { available: false, resolvedChannel: params.channel, url: null };
   }
 
   const data = (await res.json()) as {
@@ -128,4 +156,16 @@ export async function resolveCanal2DirectStream(params: {
     resolvedChannel,
     url: typeof data.url === 'string' && data.url ? data.url : null,
   };
+}
+
+export async function resolveCanal2DirectStream(params: {
+  mediaType: 'movie' | 'tv';
+  id: number;
+  imdbId?: string | null;
+  season?: number;
+  episode?: number;
+  audioPref: 'pt' | 'original';
+  signal?: AbortSignal;
+}): Promise<ResolvedCanal2StreamResponse> {
+  return resolveExternalChannelDirectStream({ ...params, channel: 2 });
 }

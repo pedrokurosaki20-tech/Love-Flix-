@@ -1,0 +1,942 @@
+package com.loveflix.app
+
+import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.regex.Matcher
+import java.util.regex.Pattern
+
+class NativeStreamProxy {
+
+    data class SubtitleItem(
+        val label: String,
+        val lang: String,
+        val proxyPath: String
+    )
+
+    data class CaptureResult(
+        val sessionId: String,
+        val channel: Int,
+        val streamUrl: String,
+        val streamKind: String,
+        val subtitlesJson: String,
+        val bumperStripped: Boolean
+    )
+
+    private class SessionState(
+        val sessionId: String,
+        val channel: Int,
+        val audioPref: String
+    ) {
+        @Volatile var capturedUrl: String? = null
+        @Volatile var streamKind: String? = null
+        @Volatile var headers: Map<String, String> = emptyMap()
+        @Volatile var cookieHeader: String = ""
+        @Volatile var prefetchedManifestText: String? = null
+        @Volatile var bumperStripped: Boolean = false
+        val probedUrls = ConcurrentHashMap.newKeySet<String>()
+        val subtitles = mutableListOf<SubtitleItem>()
+        val subtitleUrlSet = mutableSetOf<String>()
+    }
+
+    private val lock = Any()
+    @Volatile
+    private var activeSession: SessionState? = null
+
+    fun startSession(channel: Int, audioPref: String): String {
+        val sid = UUID.randomUUID().toString()
+        val safeAudio = if (audioPref == "original") "original" else "pt"
+        synchronized(lock) {
+            activeSession = SessionState(sid, channel, safeAudio)
+        }
+        return sid
+    }
+
+    fun clearSession() {
+        synchronized(lock) {
+            activeSession = null
+        }
+    }
+
+    fun isSessionActive(sid: String?): Boolean {
+        val cur = activeSession ?: return false
+        return !sid.isNullOrBlank() && cur.sessionId == sid
+    }
+
+    fun hasCapturedStream(sid: String?): Boolean {
+        val cur = activeSession ?: return false
+        return !sid.isNullOrBlank() && cur.sessionId == sid && !cur.capturedUrl.isNullOrBlank()
+    }
+
+    fun registerSubtitle(
+        sid: String,
+        rawUrl: String,
+        rawLabel: String?,
+        rawLang: String?,
+        headers: Map<String, String>,
+        cookieHeader: String?
+    ) {
+        val session = activeSession ?: return
+        if (session.sessionId != sid) return
+        if (!isSafeExternalHttpUrl(rawUrl)) return
+        if (AdBlocker.isBlockedUrl(rawUrl, false)) return
+
+        val lower = rawUrl.lowercase(Locale.ROOT)
+        if (!lower.contains(".vtt") && !lower.contains(".srt") && !lower.contains("subtitle") && !lower.contains("caption")) {
+            return
+        }
+
+        synchronized(lock) {
+            if (activeSession !== session) return
+            if (session.subtitleUrlSet.contains(rawUrl) || session.subtitles.size >= 6) return
+            session.subtitleUrlSet.add(rawUrl)
+
+            if (session.headers.isEmpty() && headers.isNotEmpty()) {
+                session.headers = sanitizeHeaders(headers)
+            }
+            if (session.cookieHeader.isBlank() && !cookieHeader.isNullOrBlank()) {
+                session.cookieHeader = cookieHeader
+            }
+
+            val meta = "${rawLabel ?: ""} ${rawLang ?: ""} $lower".lowercase(Locale.ROOT)
+            val isPt = meta.contains("por") || meta.contains("pt") || meta.contains("brasil")
+            val isEn = meta.contains("eng") || meta.contains("en-") || meta.endsWith("en")
+            val isEs = meta.contains("spa") || meta.contains("esp") || meta.contains("es")
+            val lang = when {
+                isPt -> "pt"
+                isEn -> "en"
+                isEs -> "es"
+                else -> "pt"
+            }
+            val label = when {
+                !rawLabel.isNullOrBlank() && rawLabel.length <= 36 -> rawLabel.trim()
+                isPt -> "Português"
+                isEn -> "Inglês"
+                isEs -> "Espanhol"
+                else -> "Legenda"
+            }
+
+            val encoded = URLEncoder.encode(rawUrl, "UTF-8")
+            val proxyPath = "/__native_stream/sub.vtt?sid=${Uri.encode(sid)}&u=$encoded"
+            session.subtitles.add(SubtitleItem(label = label, lang = lang, proxyPath = proxyPath))
+        }
+    }
+
+    fun probeAndRegisterCandidate(
+        sid: String,
+        candidateUrl: String,
+        headers: Map<String, String>,
+        cookieHeader: String?,
+        hintKind: String?
+    ): CaptureResult? {
+        val session = activeSession ?: return null
+        if (session.sessionId != sid) return null
+        if (!session.capturedUrl.isNullOrBlank()) return null
+
+        if (!isLikelyStreamCandidate(candidateUrl, hintKind)) return null
+        if (!session.probedUrls.add(candidateUrl)) return null
+
+        val cleanHeaders = sanitizeHeaders(headers)
+        val mergedCookie = resolveCookieHeader(candidateUrl, cookieHeader)
+        val lower = candidateUrl.lowercase(Locale.ROOT)
+        val expectHls = hintKind == "hls" || lower.contains(".m3u8") || lower.contains("m3u8")
+        val expectMp4 = hintKind == "mp4" || lower.contains(".mp4") || lower.contains(".webm") || lower.contains(".mkv")
+
+        return try {
+            if (expectHls || !expectMp4) {
+                probeHlsCandidate(session, sid, candidateUrl, cleanHeaders, mergedCookie)
+                    ?: if (!expectHls) probeDirectMediaCandidate(session, sid, candidateUrl, cleanHeaders, mergedCookie) else null
+            } else {
+                probeDirectMediaCandidate(session, sid, candidateUrl, cleanHeaders, mergedCookie)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun probeHlsCandidate(
+        session: SessionState,
+        sid: String,
+        candidateUrl: String,
+        headers: Map<String, String>,
+        cookieHeader: String
+    ): CaptureResult? {
+        val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = null, timeoutMs = 8000)
+        try {
+            val status = conn.responseCode
+            if (status !in 200..299) return null
+            val contentType = (conn.contentType ?: "").lowercase(Locale.ROOT)
+            val looksHlsType = contentType.contains("mpegurl") ||
+                contentType.contains("text/") ||
+                contentType.contains("application/octet-stream") ||
+                candidateUrl.lowercase(Locale.ROOT).contains(".m3u8")
+            if (!looksHlsType) {
+                if (contentType.startsWith("video/")) {
+                    val len = parseTotalLength(conn)
+                    if (len in 1L..2_499_999L) return null
+                    return commitCapture(
+                        session = session,
+                        sid = sid,
+                        url = conn.url?.toString() ?: candidateUrl,
+                        kind = "mp4",
+                        headers = headers,
+                        cookieHeader = cookieHeader,
+                        prefetchedManifest = null,
+                        bumperStripped = false
+                    )
+                }
+                return null
+            }
+
+            val bytes = readBoundedBytes(conn.inputStream, 2 * 1024 * 1024) ?: return null
+            val text = bytes.toString(Charsets.UTF_8)
+            if (!text.trimStart().startsWith("#EXTM3U")) return null
+
+            var strippedBumper = false
+            var finalManifestText = text
+            val isMaster = text.contains("#EXT-X-STREAM-INF")
+            if (!isMaster) {
+                val analysis = analyzeMediaPlaylist(text)
+                if (analysis.totalDurationSec in 0.1..44.9) {
+                    // Too short: likely an ad, bumper, or selo pre-roll clip
+                    return null
+                }
+                if (analysis.bumperTrimmedText != null) {
+                    finalManifestText = analysis.bumperTrimmedText
+                    strippedBumper = true
+                }
+            }
+
+            return commitCapture(
+                session = session,
+                sid = sid,
+                url = conn.url?.toString() ?: candidateUrl,
+                kind = "hls",
+                headers = headers,
+                cookieHeader = cookieHeader,
+                prefetchedManifest = finalManifestText,
+                bumperStripped = strippedBumper
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun probeDirectMediaCandidate(
+        session: SessionState,
+        sid: String,
+        candidateUrl: String,
+        headers: Map<String, String>,
+        cookieHeader: String
+    ): CaptureResult? {
+        val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = "bytes=0-1", timeoutMs = 8000)
+        try {
+            val status = conn.responseCode
+            if (status !in 200..299) return null
+            val contentType = (conn.contentType ?: "").lowercase(Locale.ROOT)
+            val isVideo = contentType.startsWith("video/") ||
+                (contentType.contains("application/octet-stream") &&
+                    (candidateUrl.lowercase(Locale.ROOT).contains(".mp4") || candidateUrl.lowercase(Locale.ROOT).contains(".webm")))
+            if (!isVideo) return null
+
+            val totalBytes = parseTotalLength(conn)
+            if (totalBytes in 1L..2_499_999L) {
+                // Too small (< 2.5 MB): likely an intro/ad/selo clip
+                return null
+            }
+
+            return commitCapture(
+                session = session,
+                sid = sid,
+                url = conn.url?.toString() ?: candidateUrl,
+                kind = "mp4",
+                headers = headers,
+                cookieHeader = cookieHeader,
+                prefetchedManifest = null,
+                bumperStripped = false
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun commitCapture(
+        session: SessionState,
+        sid: String,
+        url: String,
+        kind: String,
+        headers: Map<String, String>,
+        cookieHeader: String,
+        prefetchedManifest: String?,
+        bumperStripped: Boolean
+    ): CaptureResult? {
+        val subsJson: String
+        synchronized(lock) {
+            if (activeSession !== session || session.sessionId != sid) return null
+            if (!session.capturedUrl.isNullOrBlank()) return null
+            session.capturedUrl = url
+            session.streamKind = kind
+            session.headers = headers
+            session.cookieHeader = cookieHeader
+            session.prefetchedManifestText = prefetchedManifest
+            session.bumperStripped = bumperStripped
+
+            val arr = JSONArray()
+            for (sub in session.subtitles) {
+                arr.put(
+                    JSONObject().apply {
+                        put("label", sub.label)
+                        put("lang", sub.lang)
+                        put("src", sub.proxyPath)
+                    }
+                )
+            }
+            subsJson = arr.toString()
+        }
+
+        val proxyStreamUrl = if (kind == "hls") {
+            "/__native_stream/master.m3u8?sid=${Uri.encode(sid)}"
+        } else {
+            "/__native_stream/media.mp4?sid=${Uri.encode(sid)}"
+        }
+
+        return CaptureResult(
+            sessionId = sid,
+            channel = session.channel,
+            streamUrl = proxyStreamUrl,
+            streamKind = kind,
+            subtitlesJson = subsJson,
+            bumperStripped = bumperStripped
+        )
+    }
+
+    fun handleProxyRequest(request: WebResourceRequest?): WebResourceResponse? {
+        val uri = request?.url ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        val path = uri.path ?: return null
+        if (host != "love-flix.vercel.app" || !path.startsWith("/__native_stream/")) {
+            return null
+        }
+
+        val method = request.method?.uppercase(Locale.ROOT) ?: "GET"
+        if (method == "OPTIONS") {
+            return WebResourceResponse(
+                "text/plain",
+                "utf-8",
+                204,
+                "No Content",
+                corsHeaders(),
+                ByteArrayInputStream(ByteArray(0))
+            )
+        }
+
+        val sid = uri.getQueryParameter("sid")
+        val session = activeSession
+        if (session == null || sid.isNullOrBlank() || session.sessionId != sid) {
+            return errorResponse(403, "Forbidden")
+        }
+
+        return when (path) {
+            "/__native_stream/master.m3u8" -> serveRootManifest(session)
+            "/__native_stream/hls" -> serveHlsSubresource(session, uri)
+            "/__native_stream/media.mp4" -> serveDirectMedia(session, request)
+            "/__native_stream/sub.vtt" -> serveSubtitle(session, uri)
+            else -> errorResponse(404, "Not Found")
+        }
+    }
+
+    private fun serveRootManifest(session: SessionState): WebResourceResponse {
+        val targetUrl = session.capturedUrl ?: return errorResponse(404, "Missing stream")
+        if (!isSafeExternalHttpUrl(targetUrl)) return errorResponse(403, "Forbidden")
+
+        val cachedText = session.prefetchedManifestText
+        session.prefetchedManifestText = null
+
+        val manifestText = if (!cachedText.isNullOrBlank()) {
+            cachedText
+        } else {
+            fetchTextWithSession(targetUrl, session, 10000)
+                ?: return errorResponse(502, "Upstream manifest error")
+        }
+
+        val rewritten = rewriteManifest(manifestText, targetUrl, session)
+        val bytes = rewritten.toByteArray(Charsets.UTF_8)
+        val headers = corsHeaders().apply {
+            put("Cache-Control", "no-store")
+            put("Content-Length", bytes.size.toString())
+        }
+        return WebResourceResponse(
+            "application/vnd.apple.mpegurl",
+            "utf-8",
+            200,
+            "OK",
+            headers,
+            ByteArrayInputStream(bytes)
+        )
+    }
+
+    private fun serveHlsSubresource(session: SessionState, uri: Uri): WebResourceResponse {
+        val targetUrl = uri.getQueryParameter("u") ?: return errorResponse(400, "Missing target")
+        val kind = uri.getQueryParameter("kind") ?: "segment"
+        if (!isSafeExternalHttpUrl(targetUrl) || AdBlocker.isBlockedUrl(targetUrl, false)) {
+            return errorResponse(403, "Forbidden")
+        }
+
+        return try {
+            val conn = openUpstreamConnection(
+                targetUrl,
+                session.headers,
+                resolveCookieHeader(targetUrl, session.cookieHeader),
+                rangeHeader = null,
+                timeoutMs = 15000
+            )
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                conn.disconnect()
+                return errorResponse(502, "Upstream $status")
+            }
+
+            val ct = (conn.contentType ?: "").lowercase(Locale.ROOT)
+            val expectsManifest = kind == "manifest" ||
+                targetUrl.lowercase(Locale.ROOT).contains(".m3u8") ||
+                ct.contains("mpegurl")
+
+            if (expectsManifest) {
+                val bytes = readBoundedBytes(conn.inputStream, 3 * 1024 * 1024)
+                conn.disconnect()
+                if (bytes == null) return errorResponse(502, "Empty manifest")
+                val text = bytes.toString(Charsets.UTF_8)
+                if (text.trimStart().startsWith("#EXTM3U")) {
+                    val rewrittenText = rewriteManifest(text, conn.url?.toString() ?: targetUrl, session)
+                    val outBytes = rewrittenText.toByteArray(Charsets.UTF_8)
+                    val respHeaders = corsHeaders().apply {
+                        put("Cache-Control", "no-store")
+                        put("Content-Length", outBytes.size.toString())
+                    }
+                    return WebResourceResponse(
+                        "application/vnd.apple.mpegurl",
+                        "utf-8",
+                        200,
+                        "OK",
+                        respHeaders,
+                        ByteArrayInputStream(outBytes)
+                    )
+                }
+                val respHeaders = corsHeaders().apply {
+                    put("Content-Length", bytes.size.toString())
+                }
+                return WebResourceResponse(
+                    ct.ifBlank { "application/octet-stream" },
+                    null,
+                    200,
+                    "OK",
+                    respHeaders,
+                    ByteArrayInputStream(bytes)
+                )
+            }
+
+            val mime = when {
+                kind == "key" -> "application/octet-stream"
+                ct.contains("mp4") -> "video/mp4"
+                ct.contains("mpegurl") -> "application/vnd.apple.mpegurl"
+                ct.isNotBlank() -> ct.substringBefore(";").trim()
+                targetUrl.lowercase(Locale.ROOT).contains(".m4s") -> "video/iso.segment"
+                else -> "video/mp2t"
+            }
+            val respHeaders = corsHeaders().apply {
+                val len = conn.contentLengthLong
+                if (len > 0) put("Content-Length", len.toString())
+                put("Cache-Control", "public, max-age=300")
+            }
+            WebResourceResponse(
+                mime,
+                null,
+                200,
+                "OK",
+                respHeaders,
+                ConnectionClosingInputStream(conn.inputStream, conn)
+            )
+        } catch (_: Exception) {
+            errorResponse(502, "Proxy failure")
+        }
+    }
+
+    private fun serveDirectMedia(session: SessionState, request: WebResourceRequest): WebResourceResponse {
+        val targetUrl = session.capturedUrl ?: return errorResponse(404, "Missing media")
+        if (!isSafeExternalHttpUrl(targetUrl)) return errorResponse(403, "Forbidden")
+
+        var rangeHeader: String? = null
+        request.requestHeaders?.forEach { (k, v) ->
+            if (k.equals("range", ignoreCase = true) && !v.isNullOrBlank()) {
+                rangeHeader = v
+            }
+        }
+
+        return try {
+            val conn = openUpstreamConnection(
+                targetUrl,
+                session.headers,
+                resolveCookieHeader(targetUrl, session.cookieHeader),
+                rangeHeader = rangeHeader,
+                timeoutMs = 15000
+            )
+            val status = conn.responseCode
+            if (status !in 200..299 && status != 206) {
+                conn.disconnect()
+                return errorResponse(502, "Upstream $status")
+            }
+
+            val mime = (conn.contentType ?: "video/mp4").substringBefore(";").trim()
+            val respHeaders = corsHeaders().apply {
+                put("Accept-Ranges", "bytes")
+                conn.getHeaderField("Content-Range")?.let { put("Content-Range", it) }
+                val len = conn.contentLengthLong
+                if (len > 0) put("Content-Length", len.toString())
+                put("Cache-Control", "no-store")
+            }
+            val reason = if (status == 206) "Partial Content" else "OK"
+            WebResourceResponse(
+                mime,
+                null,
+                status,
+                reason,
+                respHeaders,
+                ConnectionClosingInputStream(conn.inputStream, conn)
+            )
+        } catch (_: Exception) {
+            errorResponse(502, "Media proxy failure")
+        }
+    }
+
+    private fun serveSubtitle(session: SessionState, uri: Uri): WebResourceResponse {
+        val targetUrl = uri.getQueryParameter("u") ?: return errorResponse(400, "Missing sub")
+        if (!isSafeExternalHttpUrl(targetUrl) || AdBlocker.isBlockedUrl(targetUrl, false)) {
+            return errorResponse(403, "Forbidden")
+        }
+
+        var text = fetchTextWithSession(targetUrl, session, 10000)
+            ?: return errorResponse(502, "Subtitle error")
+
+        if (!text.trimStart().startsWith("WEBVTT")) {
+            val converted = text.replace(Regex("(\\d{2}:\\d{2}:\\d{2}),(\\d{3})"), "$1.$2")
+            text = "WEBVTT\n\n$converted"
+        }
+
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val headers = corsHeaders().apply {
+            put("Cache-Control", "public, max-age=3600")
+            put("Content-Length", bytes.size.toString())
+        }
+        return WebResourceResponse(
+            "text/vtt",
+            "utf-8",
+            200,
+            "OK",
+            headers,
+            ByteArrayInputStream(bytes)
+        )
+    }
+
+    private fun rewriteManifest(manifestText: String, manifestUrl: String, session: SessionState): String {
+        val lines = manifestText.split(Regex("\\r?\\n"))
+        val audioLines = lines.filter {
+            it.startsWith("#EXT-X-MEDIA:") && it.uppercase(Locale.ROOT).contains("TYPE=AUDIO")
+        }
+        val hasPtAudio = audioLines.any { isPtAudioLine(it) }
+        val hasOriginalAudio = audioLines.any { !isPtAudioLine(it) }
+        var selectedOriginal = false
+        var nextBareIsVariant = false
+
+        val out = StringBuilder(manifestText.length + 1024)
+        for (rawLine in lines) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) {
+                out.append('\n')
+                continue
+            }
+
+            if (trimmed.startsWith("#")) {
+                if (trimmed.startsWith("#EXT-X-STREAM-INF:")) {
+                    nextBareIsVariant = true
+                } else if (trimmed.startsWith("#EXTINF:")) {
+                    nextBareIsVariant = false
+                }
+
+                var updated = rawLine
+
+                if (trimmed.startsWith("#EXT-X-MEDIA:") && trimmed.uppercase(Locale.ROOT).contains("TYPE=AUDIO")) {
+                    val isPt = isPtAudioLine(trimmed)
+                    val preferThis = if (session.audioPref == "original") {
+                        if (hasOriginalAudio) !isPt && !selectedOriginal else isPt
+                    } else {
+                        hasPtAudio && isPt
+                    }
+                    if (preferThis && session.audioPref == "original" && !isPt) {
+                        selectedOriginal = true
+                    }
+                    if ((session.audioPref == "original" && hasOriginalAudio) || (session.audioPref == "pt" && hasPtAudio)) {
+                        val flag = if (preferThis) "YES" else "NO"
+                        updated = updated.replace(Regex("DEFAULT=(YES|NO)", RegexOption.IGNORE_CASE), "DEFAULT=$flag")
+                        updated = updated.replace(Regex("AUTOSELECT=(YES|NO)", RegexOption.IGNORE_CASE), "AUTOSELECT=$flag")
+                    }
+                }
+
+                updated = rewriteTagUriAttributes(updated, manifestUrl, session)
+                out.append(updated).append('\n')
+                continue
+            }
+
+            val resolved = resolveUrl(manifestUrl, trimmed)
+            val kind = if (nextBareIsVariant || trimmed.lowercase(Locale.ROOT).contains(".m3u8")) {
+                "manifest"
+            } else {
+                "segment"
+            }
+            nextBareIsVariant = false
+            out.append(buildLocalHlsProxyUrl(session.sessionId, kind, resolved)).append('\n')
+        }
+        return out.toString()
+    }
+
+    private fun rewriteTagUriAttributes(line: String, manifestUrl: String, session: SessionState): String {
+        val kind = when {
+            line.startsWith("#EXT-X-KEY:") || line.startsWith("#EXT-X-SESSION-KEY:") -> "key"
+            line.startsWith("#EXT-X-MAP:") -> "segment"
+            line.startsWith("#EXT-X-MEDIA:") && line.uppercase(Locale.ROOT).contains("TYPE=SUBTITLES") -> "manifest"
+            else -> "manifest"
+        }
+        val matcher = URI_ATTR_PATTERN.matcher(line)
+        val sb = StringBuffer()
+        while (matcher.find()) {
+            val rel = matcher.group(1) ?: ""
+            val abs = resolveUrl(manifestUrl, rel)
+            val proxied = buildLocalHlsProxyUrl(session.sessionId, kind, abs)
+            matcher.appendReplacement(sb, Matcher.quoteReplacement("URI=\"$proxied\""))
+        }
+        matcher.appendTail(sb)
+        return sb.toString()
+    }
+
+    private fun buildLocalHlsProxyUrl(sid: String, kind: String, targetUrl: String): String {
+        val encoded = URLEncoder.encode(targetUrl, "UTF-8")
+        return "https://love-flix.vercel.app/__native_stream/hls?sid=${Uri.encode(sid)}&kind=$kind&u=$encoded"
+    }
+
+    private data class PlaylistAnalysis(
+        val totalDurationSec: Double,
+        val bumperTrimmedText: String?
+    )
+
+    private fun analyzeMediaPlaylist(text: String): PlaylistAnalysis {
+        val lines = text.split(Regex("\\r?\\n"))
+        var totalDur = 0.0
+        var firstBlockDur = 0.0
+        var firstDiscontinuityLineIdx = -1
+        var seenAnyExtInf = false
+
+        for (i in lines.indices) {
+            val l = lines[i].trim()
+            if (l.startsWith("#EXTINF:")) {
+                seenAnyExtInf = true
+                val durStr = l.substringAfter("#EXTINF:").substringBefore(",").trim()
+                val d = durStr.toDoubleOrNull() ?: 0.0
+                totalDur += d
+                if (firstDiscontinuityLineIdx == -1) {
+                    firstBlockDur += d
+                }
+            } else if (l == "#EXT-X-DISCONTINUITY" && seenAnyExtInf && firstDiscontinuityLineIdx == -1) {
+                firstDiscontinuityLineIdx = i
+            }
+        }
+
+        // Only strip a leading stitched bumper block if it's cleanly delimited by EXT-X-DISCONTINUITY,
+        // is between 2s and 25s long, and leaves > 60s of real content afterward.
+        var trimmed: String? = null
+        if (firstDiscontinuityLineIdx > 0 && firstBlockDur in 2.0..25.0 && (totalDur - firstBlockDur) >= 60.0) {
+            val sb = StringBuilder()
+            var skippedFirstSection = false
+            for (i in lines.indices) {
+                val l = lines[i].trim()
+                if (!skippedFirstSection) {
+                    if (i == 0 || (l.startsWith("#EXTM3U") || l.startsWith("#EXT-X-VERSION") ||
+                                l.startsWith("#EXT-X-TARGETDURATION") || l.startsWith("#EXT-X-MEDIA-SEQUENCE") ||
+                                l.startsWith("#EXT-X-PLAYLIST-TYPE"))
+                    ) {
+                        sb.append(lines[i]).append('\n')
+                    } else if (i == firstDiscontinuityLineIdx) {
+                        skippedFirstSection = true
+                    }
+                    continue
+                }
+                sb.append(lines[i]).append('\n')
+            }
+            val result = sb.toString()
+            if (result.contains("#EXTINF:")) {
+                trimmed = result
+            }
+        }
+
+        return PlaylistAnalysis(totalDurationSec = totalDur, bumperTrimmedText = trimmed)
+    }
+
+    private fun isPtAudioLine(line: String): Boolean {
+        return Regex("LANGUAGE=\"(por|pt|pt-BR)\"", RegexOption.IGNORE_CASE).containsMatchIn(line) ||
+            Regex("NAME=\"[^\"]*(Portug|Dublado|Brasil)", RegexOption.IGNORE_CASE).containsMatchIn(line)
+    }
+
+    private fun isLikelyStreamCandidate(rawUrl: String, hintKind: String?): Boolean {
+        if (!isSafeExternalHttpUrl(rawUrl)) return false
+        if (AdBlocker.isBlockedUrl(rawUrl, false)) return false
+
+        val lower = rawUrl.lowercase(Locale.ROOT)
+        val uri = try { Uri.parse(rawUrl) } catch (_: Exception) { return false }
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+        val path = uri.path?.lowercase(Locale.ROOT) ?: ""
+
+        if (host == "love-flix.vercel.app" ||
+            host.contains("challenges.cloudflare.com") ||
+            host.contains("cloudflareinsights.com") ||
+            host.contains("themoviedb.org") ||
+            host.contains("tmdb.org")
+        ) {
+            return false
+        }
+
+        // Ignore obvious static UI assets, images, fonts, and individual media segments
+        if (NON_STREAM_EXTENSIONS.any { path.endsWith(it) }) {
+            return false
+        }
+
+        // Ignore obvious ad / bumper / selo / preview filenames
+        if (BUMPER_URL_HINTS.any { lower.contains(it) }) {
+            return false
+        }
+
+        if (hintKind == "hls" || hintKind == "mp4") return true
+        return path.contains(".m3u8") ||
+            path.contains(".mp4") ||
+            path.contains(".webm") ||
+            lower.contains(".m3u8?") ||
+            lower.contains("mime=application/vnd.apple.mpegurl")
+    }
+
+    private fun isSafeExternalHttpUrl(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        val url = try { URL(rawUrl) } catch (_: Exception) { return false }
+        val proto = url.protocol.lowercase(Locale.ROOT)
+        if (proto != "http" && proto != "https") return false
+        val host = url.host.lowercase(Locale.ROOT).trim()
+        if (host.isEmpty() || host == "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+            return false
+        }
+        if (host == "127.0.0.1" || host == "0.0.0.0" || host == "::1" || host == "[::1]") {
+            return false
+        }
+        if (host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("169.254.")) {
+            return false
+        }
+        if (Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\.").containsMatchIn(host)) {
+            return false
+        }
+        return try {
+            val addr = InetAddress.getByName(host)
+            if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isSiteLocalAddress || addr.isMulticastAddress) {
+                return false
+            }
+            if (addr is Inet6Address) {
+                val b = addr.address
+                if ((b[0].toInt() and 0xfe) == 0xfc) return false // ULA fc00::/7
+            } else if (addr is Inet4Address) {
+                val b = addr.address
+                val b0 = b[0].toInt() and 0xFF
+                val b1 = b[1].toInt() and 0xFF
+                if (b0 == 100 && b1 in 64..127) return false // CGNAT 100.64/10
+            }
+            true
+        } catch (_: Exception) {
+            true // DNS might resolve lazily on upstream network stack; hostname literals already checked
+        }
+    }
+
+    private fun sanitizeHeaders(raw: Map<String, String>): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        for ((k, v) in raw) {
+            val lk = k.lowercase(Locale.ROOT)
+            if (lk == "referer" || lk == "origin" || lk == "user-agent") {
+                if (!v.contains('\r') && !v.contains('\n') && v.length <= 1024) {
+                    out[k] = v
+                }
+            }
+        }
+        return out
+    }
+
+    private fun resolveCookieHeader(url: String, fallbackCookie: String?): String {
+        val cmCookie = try {
+            CookieManager.getInstance().getCookie(url)
+        } catch (_: Exception) {
+            null
+        }
+        return when {
+            !cmCookie.isNullOrBlank() -> cmCookie
+            !fallbackCookie.isNullOrBlank() -> fallbackCookie
+            else -> ""
+        }
+    }
+
+    private fun openUpstreamConnection(
+        targetUrl: String,
+        headers: Map<String, String>,
+        cookieHeader: String,
+        rangeHeader: String?,
+        timeoutMs: Int
+    ): HttpURLConnection {
+        val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            connectTimeout = timeoutMs
+            readTimeout = timeoutMs
+            requestMethod = "GET"
+            setRequestProperty("Accept", "*/*")
+            val ua = headers.entries.firstOrNull { it.key.equals("user-agent", true) }?.value
+                ?: DEFAULT_USER_AGENT
+            setRequestProperty("User-Agent", ua)
+            headers.entries.firstOrNull { it.key.equals("referer", true) }?.value?.let {
+                setRequestProperty("Referer", it)
+            }
+            headers.entries.firstOrNull { it.key.equals("origin", true) }?.value?.let {
+                setRequestProperty("Origin", it)
+            }
+            if (cookieHeader.isNotBlank()) {
+                setRequestProperty("Cookie", cookieHeader)
+            }
+            if (!rangeHeader.isNullOrBlank()) {
+                setRequestProperty("Range", rangeHeader)
+            }
+        }
+        return conn
+    }
+
+    private fun fetchTextWithSession(targetUrl: String, session: SessionState, timeoutMs: Int): String? {
+        val conn = openUpstreamConnection(
+            targetUrl,
+            session.headers,
+            resolveCookieHeader(targetUrl, session.cookieHeader),
+            rangeHeader = null,
+            timeoutMs = timeoutMs
+        )
+        return try {
+            if (conn.responseCode !in 200..299) null
+            else readBoundedBytes(conn.inputStream, 3 * 1024 * 1024)?.toString(Charsets.UTF_8)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun parseTotalLength(conn: HttpURLConnection): Long {
+        val contentRange = conn.getHeaderField("Content-Range")
+        if (!contentRange.isNullOrBlank() && contentRange.contains('/')) {
+            val totalPart = contentRange.substringAfterLast('/').trim()
+            val parsed = totalPart.toLongOrNull()
+            if (parsed != null && parsed > 0) return parsed
+        }
+        return conn.contentLengthLong
+    }
+
+    private fun readBoundedBytes(input: InputStream?, maxBytes: Int): ByteArray? {
+        if (input == null) return null
+        val buf = ByteArray(16384)
+        val out = java.io.ByteArrayOutputStream()
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun resolveUrl(baseUrl: String, relative: String): String {
+        return try {
+            URL(URL(baseUrl), relative).toString()
+        } catch (_: Exception) {
+            relative
+        }
+    }
+
+    private fun corsHeaders(): MutableMap<String, String> = linkedMapOf(
+        "Access-Control-Allow-Origin" to "*",
+        "Access-Control-Allow-Methods" to "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers" to "Range, Content-Type",
+        "Access-Control-Expose-Headers" to "Content-Length, Content-Range"
+    )
+
+    private fun errorResponse(code: Int, reason: String): WebResourceResponse {
+        return WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            code,
+            reason,
+            corsHeaders(),
+            ByteArrayInputStream(reason.toByteArray(Charsets.UTF_8))
+        )
+    }
+
+    private class ConnectionClosingInputStream(
+        inner: InputStream,
+        private val conn: HttpURLConnection
+    ) : FilterInputStream(inner) {
+        override fun close() {
+            try {
+                super.close()
+            } finally {
+                try {
+                    conn.disconnect()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val DEFAULT_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+        private val URI_ATTR_PATTERN = Pattern.compile("URI=\"([^\"]+)\"")
+
+        private val NON_STREAM_EXTENSIONS = listOf(
+            ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+            ".svg", ".ico", ".woff", ".woff2", ".ttf", ".eot", ".ts", ".m4s",
+            ".vtt", ".srt", ".html", ".htm", ".xml"
+        )
+
+        private val BUMPER_URL_HINTS = listOf(
+            "oferecimento",
+            "superflix-intro",
+            "superflix-selo",
+            "preroll",
+            "pre-roll",
+            "vast",
+            "vpaid",
+            "/ads/",
+            "doubleclick",
+            "lv_0_20261031"
+        )
+    }
+}

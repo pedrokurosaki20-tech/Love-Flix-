@@ -39,12 +39,20 @@ import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.loveflix.app.databinding.ActivityMainBinding
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
+
+    private enum class ExtractorUiMode {
+        HIDDEN,
+        CHALLENGE,
+        FALLBACK_PLAYER
+    }
 
     private lateinit var binding: ActivityMainBinding
     private var customFullscreenView: View? = null
@@ -57,7 +65,10 @@ class MainActivity : AppCompatActivity() {
     private var splashPausedPositionMs = 0
     private val splashSafetyHandler = Handler(Looper.getMainLooper())
 
-    // Dedicated Native Canal 2 Player State
+    // Dedicated Native Canal 2 & 3 Extractor / Fallback Player State
+    private val nativeStreamProxy = NativeStreamProxy()
+    private val streamProbeExecutor = Executors.newFixedThreadPool(2)
+
     @Volatile
     private var canal2Active = false
     @Volatile
@@ -65,6 +76,14 @@ class MainActivity : AppCompatActivity() {
     private var canal2NativeFullscreen = false
     @Volatile
     private var canal2AudioPref = "pt"
+    @Volatile
+    private var canal2Channel = 2
+    @Volatile
+    private var canal2ExtractorMode = true
+    @Volatile
+    private var canal2UiMode = ExtractorUiMode.HIDDEN
+    @Volatile
+    private var canal2StreamSessionId: String? = null
     private var canal2TargetUrl: String? = null
     private var canal2LastBoundsJson = "{}"
     private var canal2DocStartScript: ScriptHandler? = null
@@ -244,6 +263,7 @@ class MainActivity : AppCompatActivity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
+                nativeStreamProxy.handleProxyRequest(request)?.let { return it }
                 val url = request?.url?.toString() ?: return null
                 if (AdBlocker.isBlockedUrl(url, request.isForMainFrame)) {
                     return AdBlocker.emptyResponse()
@@ -420,6 +440,25 @@ class MainActivity : AppCompatActivity() {
                 if (AdBlocker.isBlockedUrl(url, request.isForMainFrame)) {
                     return AdBlocker.emptyResponse()
                 }
+                val sid = canal2StreamSessionId
+                if (canal2Active && canal2ExtractorMode && !sid.isNullOrBlank() && !nativeStreamProxy.hasCapturedStream(sid)) {
+                    val lower = url.lowercase(Locale.ROOT)
+                    val headers = request.requestHeaders ?: emptyMap()
+                    if (lower.contains(".vtt") || lower.contains(".srt")) {
+                        val cookie = try { CookieManager.getInstance().getCookie(url) } catch (_: Exception) { null }
+                        streamProbeExecutor.execute {
+                            nativeStreamProxy.registerSubtitle(sid, url, null, null, headers, cookie)
+                        }
+                    } else if (
+                        lower.contains(".m3u8") ||
+                        lower.contains(".mp4") ||
+                        lower.contains(".webm") ||
+                        lower.contains(".mkv") ||
+                        lower.contains("mime=application/vnd.apple.mpegurl")
+                    ) {
+                        probeCandidateAsync(sid, url, headers, null)
+                    }
+                }
                 return super.shouldInterceptRequest(view, request)
             }
 
@@ -440,8 +479,9 @@ class MainActivity : AppCompatActivity() {
                     val host = uri.host?.lowercase() ?: return true
                     val isWrapperHost = host == "love-flix.vercel.app"
                     val isSuperFlix = host.contains("superflixapi")
+                    val isStreamBetter = host.contains("streambetter")
                     val isCloudflare = host.contains("challenges.cloudflare.com")
-                    if (!isWrapperHost && !isSuperFlix && !isCloudflare) {
+                    if (!isWrapperHost && !isSuperFlix && !isStreamBetter && !isCloudflare) {
                         return true
                     }
                 }
@@ -596,38 +636,85 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.canal2Container.visibility = View.VISIBLE
-        if (canal2IntroPlaying) {
-            binding.canal2Container.alpha = 0.005f
-            binding.canal2Container.passThroughTouches = true
-            binding.canal2FloatingControls.visibility = View.GONE
-        } else {
+        val shouldShowVisually =
+            !canal2IntroPlaying &&
+                (canal2UiMode == ExtractorUiMode.CHALLENGE || canal2UiMode == ExtractorUiMode.FALLBACK_PLAYER)
+        if (shouldShowVisually) {
             binding.canal2Container.alpha = 1f
             binding.canal2Container.passThroughTouches = false
             binding.canal2FloatingControls.visibility =
-                if (showFloatingControls) View.VISIBLE else View.GONE
+                if (showFloatingControls && canal2UiMode == ExtractorUiMode.FALLBACK_PLAYER) View.VISIBLE else View.GONE
+        } else {
+            binding.canal2Container.alpha = 0.005f
+            binding.canal2Container.passThroughTouches = true
+            binding.canal2FloatingControls.visibility = View.GONE
         }
     }
 
-    private fun closeCanal2Native() {
+    private fun stopExtractorWebViewOnly() {
         canal2Active = false
-        canal2IntroPlaying = false
+        canal2ExtractorMode = false
+        canal2UiMode = ExtractorUiMode.HIDDEN
         canal2TargetUrl = null
-        if (canal2NativeFullscreen) {
-            canal2NativeFullscreen = false
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            configureSystemBars(fullscreen = false)
-            binding.canal2FullscreenBtn.text = "Tela cheia"
-        }
         canal2DocStartScript?.remove()
         canal2DocStartScript = null
         canal2WrapperHtml = null
-        binding.canal2Container.passThroughTouches = false
+        binding.canal2Container.passThroughTouches = true
         binding.canal2Container.visibility = View.GONE
         binding.canal2FloatingControls.visibility = View.GONE
         try {
             binding.canal2WebView.stopLoading()
             binding.canal2WebView.loadUrl("about:blank")
         } catch (_: Exception) {
+        }
+    }
+
+    private fun closeCanal2Native() {
+        nativeStreamProxy.clearSession()
+        canal2StreamSessionId = null
+        canal2IntroPlaying = false
+        stopExtractorWebViewOnly()
+        if (canal2NativeFullscreen) {
+            canal2NativeFullscreen = false
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            configureSystemBars(fullscreen = false)
+            binding.canal2FullscreenBtn.text = "Tela cheia"
+        }
+        binding.canal2Container.passThroughTouches = false
+    }
+
+    private fun probeCandidateAsync(
+        sid: String,
+        url: String,
+        headers: Map<String, String>,
+        hintKind: String?
+    ) {
+        val cookie = try {
+            CookieManager.getInstance().getCookie(url)
+        } catch (_: Exception) {
+            null
+        }
+        streamProbeExecutor.execute {
+            val result = nativeStreamProxy.probeAndRegisterCandidate(sid, url, headers, cookie, hintKind)
+                ?: return@execute
+            runOnUiThread {
+                if (!canal2Active || canal2StreamSessionId != result.sessionId) {
+                    return@runOnUiThread
+                }
+                stopExtractorWebViewOnly()
+                val payload = JSONObject().apply {
+                    put("channel", result.channel)
+                    put("sessionId", result.sessionId)
+                    put("streamUrl", result.streamUrl)
+                    put("streamKind", result.streamKind)
+                    put("subtitles", JSONArray(result.subtitlesJson))
+                    put("bumperStripped", result.bumperStripped)
+                }.toString()
+                binding.webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('loveflix:native-stream-ready', { detail: $payload }));",
+                    null
+                )
+            }
         }
     }
 
@@ -652,9 +739,26 @@ class MainActivity : AppCompatActivity() {
             introPlaying: Boolean,
             boundsJson: String
         ) {
+            openNativeChannel(2, url, audioPref, introPlaying, boundsJson)
+        }
+
+        @JavascriptInterface
+        fun openNativeChannel(
+            channel: Int,
+            url: String,
+            audioPref: String,
+            introPlaying: Boolean,
+            boundsJson: String
+        ) {
             if (!Canal2Automation.isAllowedCanal2Url(url)) return
+            val safeChannel = if (channel == 3) 3 else 2
             runOnUiThread {
+                val sid = nativeStreamProxy.startSession(safeChannel, audioPref)
+                canal2StreamSessionId = sid
+                canal2Channel = safeChannel
                 canal2Active = true
+                canal2ExtractorMode = true
+                canal2UiMode = ExtractorUiMode.HIDDEN
                 canal2TargetUrl = url
                 canal2AudioPref = if (audioPref == "original") "original" else "pt"
                 canal2IntroPlaying = introPlaying
@@ -682,12 +786,14 @@ class MainActivity : AppCompatActivity() {
         fun setCanal2IntroActive(introPlaying: Boolean) {
             runOnUiThread {
                 canal2IntroPlaying = introPlaying
-                applyCanal2Bounds(canal2LastBoundsJson)
-                val jsFlag = if (introPlaying) "true" else "false"
-                binding.canal2WebView.evaluateJavascript(
-                    "window.__lfSetIntroState && window.__lfSetIntroState($jsFlag);",
-                    null
-                )
+                if (canal2Active) {
+                    applyCanal2Bounds(canal2LastBoundsJson)
+                    val jsFlag = if (introPlaying) "true" else "false"
+                    binding.canal2WebView.evaluateJavascript(
+                        "window.__lfSetIntroState && window.__lfSetIntroState($jsFlag);",
+                        null
+                    )
+                }
             }
         }
 
@@ -726,8 +832,61 @@ class MainActivity : AppCompatActivity() {
         fun isIntroPlaying(): Boolean = canal2IntroPlaying
 
         @JavascriptInterface
+        fun isExtractorMode(): Boolean = canal2ExtractorMode
+
+        @JavascriptInterface
+        fun hasCapturedStream(): Boolean = nativeStreamProxy.hasCapturedStream(canal2StreamSessionId)
+
+        @JavascriptInterface
         fun onControlFrameAttached(@Suppress("UNUSED_PARAMETER") url: String) {
-            // Document-start script confirmed active inside SuperFlix frame
+            // Document-start script confirmed active inside SuperFlix / StreamBetter frame
+        }
+
+        @JavascriptInterface
+        fun onJsStreamCandidate(
+            url: String,
+            kindHint: String,
+            pageUrl: String,
+            referrerUrl: String
+        ) {
+            val sid = canal2StreamSessionId ?: return
+            if (!canal2Active || !canal2ExtractorMode || nativeStreamProxy.hasCapturedStream(sid)) return
+            val headers = LinkedHashMap<String, String>()
+            val effectiveRef = when {
+                pageUrl.startsWith("http") -> pageUrl
+                referrerUrl.startsWith("http") -> referrerUrl
+                else -> ""
+            }
+            if (effectiveRef.isNotBlank()) {
+                headers["Referer"] = effectiveRef
+                try {
+                    val u = Uri.parse(effectiveRef)
+                    if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) {
+                        headers["Origin"] = "${u.scheme}://${u.host}"
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            probeCandidateAsync(sid, url, headers, kindHint.ifBlank { null })
+        }
+
+        @JavascriptInterface
+        fun onJsSubtitleCandidate(
+            url: String,
+            label: String,
+            lang: String,
+            pageUrl: String
+        ) {
+            val sid = canal2StreamSessionId ?: return
+            if (!canal2Active || !canal2ExtractorMode) return
+            val headers = LinkedHashMap<String, String>()
+            if (pageUrl.startsWith("http")) {
+                headers["Referer"] = pageUrl
+            }
+            val cookie = try { CookieManager.getInstance().getCookie(url) } catch (_: Exception) { null }
+            streamProbeExecutor.execute {
+                nativeStreamProxy.registerSubtitle(sid, url, label, lang, headers, cookie)
+            }
         }
 
         @JavascriptInterface
@@ -786,12 +945,42 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onVideoAlive() {
-            dispatchEventToMainWebView("loveflix:canal2-video-alive")
+            if (!canal2ExtractorMode) {
+                dispatchEventToMainWebView("loveflix:canal2-video-alive")
+            }
         }
 
         @JavascriptInterface
         fun onChallengeVisible() {
-            dispatchEventToMainWebView("loveflix:canal2-challenge-visible")
+            runOnUiThread {
+                if (!canal2Active) return@runOnUiThread
+                canal2UiMode = ExtractorUiMode.CHALLENGE
+                applyCanal2Bounds(canal2LastBoundsJson)
+                dispatchEventToMainWebView("loveflix:canal2-challenge-visible")
+            }
+        }
+
+        @JavascriptInterface
+        fun onChallengeCleared() {
+            runOnUiThread {
+                if (!canal2Active) return@runOnUiThread
+                if (canal2UiMode == ExtractorUiMode.CHALLENGE) {
+                    canal2UiMode = ExtractorUiMode.HIDDEN
+                    applyCanal2Bounds(canal2LastBoundsJson)
+                }
+                dispatchEventToMainWebView("loveflix:canal2-challenge-cleared")
+            }
+        }
+
+        @JavascriptInterface
+        fun onFallbackPlayerReady() {
+            runOnUiThread {
+                if (!canal2Active) return@runOnUiThread
+                canal2ExtractorMode = false
+                canal2UiMode = ExtractorUiMode.FALLBACK_PLAYER
+                applyCanal2Bounds(canal2LastBoundsJson)
+                dispatchEventToMainWebView("loveflix:canal2-video-alive")
+            }
         }
 
         @JavascriptInterface
@@ -914,6 +1103,8 @@ class MainActivity : AppCompatActivity() {
             binding.splashVideoView.stopPlayback()
         } catch (_: Exception) {
         }
+        nativeStreamProxy.clearSession()
+        streamProbeExecutor.shutdownNow()
         canal2DocStartScript?.remove()
         canal2DocStartScript = null
         customFullscreenCallback = null

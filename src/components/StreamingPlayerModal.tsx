@@ -22,8 +22,9 @@ import { isCinemaOnlyMovie, tmdbService } from '../services/tmdb';
 import type { ExternalPlaybackAction } from '../types/externalRoom';
 import {
   computeNormalizedElementBounds,
-  isAndroidNativeCanal2Available,
-  resolveCanal2DirectStream,
+  isAndroidNativeExternalChannelAvailable,
+  resolveExternalChannelDirectStream,
+  type NativeCapturedStreamDetail,
 } from '../utils/nativeBridge';
 
 const OFFICIAL_LOVEFLIX_INTRO_VIDEO = '/assets/aistudio/lv_0_20261031073011_3b9bb1a5.mp4';
@@ -90,12 +91,15 @@ export const StreamingPlayerModal: React.FC = () => {
   const [iframeFillZoom, setIframeFillZoom] = useState(false);
   const [sendingToRoom, setSendingToRoom] = useState(false);
   const [remoteSyncNotice, setRemoteSyncNotice] = useState<string | null>(null);
+  const [nativeCapturedStream, setNativeCapturedStream] =
+    useState<NativeCapturedStreamDetail | null>(null);
 
   const playerScreenRef = useRef<HTMLDivElement | null>(null);
   const videoStageRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const remoteNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nativeCanal2ActiveKeyRef = useRef<string | null>(null);
+  const nativeWaitIntroSessionRef = useRef<{ sessionId: string; waitIntro: boolean } | null>(null);
   const isNativeFullscreenRef = useRef(false);
   isNativeFullscreenRef.current = isNativeFullscreen;
 
@@ -199,7 +203,10 @@ export const StreamingPlayerModal: React.FC = () => {
   }, []);
 
   const handleToggleFullscreen = useCallback(() => {
-    if (isAndroidNativeCanal2Available() && activePlayer?.channel === 2) {
+    if (
+      isAndroidNativeExternalChannelAvailable() &&
+      (activePlayer?.channel === 2 || activePlayer?.channel === 3)
+    ) {
       const nextFs = !isNativeFullscreenRef.current;
       try {
         window.LoveFlixNative?.setNativeFullscreen?.(nextFs);
@@ -665,7 +672,14 @@ export const StreamingPlayerModal: React.FC = () => {
     };
     const onNativeFsChanged = (ev: Event) => {
       const detail = (ev as CustomEvent<{ fullscreen?: boolean }>).detail;
-      setIsNativeFullscreen(Boolean(detail?.fullscreen));
+      const isFs = Boolean(detail?.fullscreen);
+      setIsNativeFullscreen(isFs);
+      try {
+        iframeRef.current?.contentWindow?.postMessage(
+          { type: 'LOVEFLIX_FULLSCREEN_STATE', fullscreen: isFs },
+          '*'
+        );
+      } catch {}
     };
     document.addEventListener('fullscreenchange', syncFsState);
     document.addEventListener('webkitfullscreenchange', syncFsState);
@@ -759,7 +773,10 @@ export const StreamingPlayerModal: React.FC = () => {
       });
     });
 
-    if (isAndroidNativeCanal2Available() && effectiveChannel === 2) {
+    if (
+      isAndroidNativeExternalChannelAvailable() &&
+      (effectiveChannel === 2 || effectiveChannel === 3)
+    ) {
       try {
         window.LoveFlixNative?.setNativeFullscreen?.(true);
       } catch {}
@@ -781,6 +798,8 @@ export const StreamingPlayerModal: React.FC = () => {
       window.LoveFlixNative?.setNativeFullscreen?.(false);
     } catch {}
     nativeCanal2ActiveKeyRef.current = null;
+    nativeWaitIntroSessionRef.current = null;
+    setNativeCapturedStream(null);
     setIsPlayingIntro(false);
     setIsNativeFullscreen(false);
     lastIntroContentKeyRef.current = null;
@@ -790,13 +809,20 @@ export const StreamingPlayerModal: React.FC = () => {
     closePlayerSession();
   }, [closePlayerSession, exitNativeFullscreenIfActive]);
 
-  const useNativeCanal2 = Boolean(
+  const useNativeExtractor = Boolean(
     activePlayer &&
-      activePlayer.channel === 2 &&
-      isAndroidNativeCanal2Available() &&
+      (activePlayer.channel === 2 || activePlayer.channel === 3) &&
+      isAndroidNativeExternalChannelAvailable() &&
       !activeIsCinemaExclusive &&
       !(activeAvailableChannels !== null && activeAvailableChannels.length === 0)
   );
+
+  const effectiveIsPlayingIntroRef = useRef(effectiveIsPlayingIntro);
+  effectiveIsPlayingIntroRef.current = effectiveIsPlayingIntro;
+  const activeAvailableChannelsRef = useRef(activeAvailableChannels);
+  activeAvailableChannelsRef.current = activeAvailableChannels;
+  const switchPlayerChannelRef = useRef(switchPlayerChannel);
+  switchPlayerChannelRef.current = switchPlayerChannel;
 
   const shouldShowNativeFloatingControls = useCallback(() => {
     if (typeof window === 'undefined') return false;
@@ -808,9 +834,12 @@ export const StreamingPlayerModal: React.FC = () => {
     return isFs || isLandscapeMobile;
   }, []);
 
-  // Native Android Canal 2 Bridge: resolve direct SuperFlix URL and open dedicated native WebView
+  // Native Android Extractor Bridge (Canal 2 & Canal 3): extracts stream into custom player, with invisible Turnstile / auto-server selection
   useEffect(() => {
-    if (!useNativeCanal2 || !activePlayer || resolvingActiveImdb) {
+    setNativeCapturedStream(null);
+    nativeWaitIntroSessionRef.current = null;
+
+    if (!useNativeExtractor || !activePlayer || resolvingActiveImdb) {
       if (nativeCanal2ActiveKeyRef.current) {
         try {
           window.LoveFlixNative?.closeCanal2?.();
@@ -820,40 +849,40 @@ export const StreamingPlayerModal: React.FC = () => {
       return;
     }
 
-    const nativeKey = `${activePlayer.mediaType}-${activePlayer.id}-${activePlayer.imdbId || 'tmdb'}-${activePlayer.season || 0}-${activePlayer.episode || 0}-${preferredAudio}`;
+    const activeChannel = activePlayer.channel as 2 | 3;
+    const nativeKey = `${activeChannel}-${activePlayer.mediaType}-${activePlayer.id}-${activePlayer.imdbId || 'tmdb'}-${activePlayer.season || 0}-${activePlayer.episode || 0}-${preferredAudio}`;
     const controller = new AbortController();
     let cancelled = false;
 
     setIframeLoading(true);
 
-    resolveCanal2DirectStream({
+    resolveExternalChannelDirectStream({
       mediaType: activePlayer.mediaType,
       id: activePlayer.id,
       imdbId: activePlayer.imdbId,
       season: activePlayer.season,
       episode: activePlayer.episode,
+      channel: activeChannel,
       audioPref: preferredAudio,
       signal: controller.signal,
     })
       .then((res) => {
         if (cancelled) return;
         if (!res.available) {
-          const pool =
-            activeAvailableChannels && activeAvailableChannels.length > 0
-              ? activeAvailableChannels
-              : ([1, 3] as Array<1 | 2 | 3>);
-          const next = pool.find((c) => c !== 2);
-          setActiveAvailableChannels((prev) => (prev ? prev.filter((c) => c !== 2) : prev));
+          const avail = activeAvailableChannelsRef.current;
+          const pool = avail && avail.length > 0 ? avail : ([1, 2, 3] as Array<1 | 2 | 3>);
+          const next = pool.find((c) => c !== activeChannel);
+          setActiveAvailableChannels((prev) => (prev ? prev.filter((c) => c !== activeChannel) : prev));
           if (next) {
-            switchPlayerChannel(next);
+            switchPlayerChannelRef.current(next);
           } else {
             setActiveAvailableChannels([]);
           }
           return;
         }
 
-        if (res.resolvedChannel !== 2) {
-          switchPlayerChannel(res.resolvedChannel);
+        if (res.resolvedChannel !== activeChannel) {
+          switchPlayerChannelRef.current(res.resolvedChannel);
           return;
         }
 
@@ -867,12 +896,23 @@ export const StreamingPlayerModal: React.FC = () => {
           visible: true,
           showFloatingControls: shouldShowNativeFloatingControls(),
         });
-        window.LoveFlixNative?.openCanal2?.(
-          res.url,
-          preferredAudio,
-          effectiveIsPlayingIntro,
-          JSON.stringify(bounds)
-        );
+        const introNow = effectiveIsPlayingIntroRef.current;
+        if (typeof window.LoveFlixNative?.openNativeChannel === 'function') {
+          window.LoveFlixNative.openNativeChannel(
+            activeChannel,
+            res.url,
+            preferredAudio,
+            introNow,
+            JSON.stringify(bounds)
+          );
+        } else if (activeChannel === 2) {
+          window.LoveFlixNative?.openCanal2?.(
+            res.url,
+            preferredAudio,
+            introNow,
+            JSON.stringify(bounds)
+          );
+        }
       })
       .catch(() => {
         if (!cancelled) setIframeLoading(false);
@@ -881,31 +921,37 @@ export const StreamingPlayerModal: React.FC = () => {
     return () => {
       cancelled = true;
       controller.abort();
+      if (nativeCanal2ActiveKeyRef.current) {
+        try {
+          window.LoveFlixNative?.closeCanal2?.();
+        } catch {}
+        nativeCanal2ActiveKeyRef.current = null;
+      }
     };
   }, [
-    useNativeCanal2,
+    useNativeExtractor,
     activePlayer?.id,
     activePlayer?.mediaType,
     activePlayer?.imdbId,
+    activePlayer?.channel,
     activePlayer?.season,
     activePlayer?.episode,
     resolvingActiveImdb,
     preferredAudio,
-    switchPlayerChannel,
     shouldShowNativeFloatingControls,
   ]);
 
-  // Keep Android Canal 2 WebView intro mute/visibility synchronized
+  // Keep Android Extractor WebView intro mute/visibility synchronized until stream is captured
   useEffect(() => {
-    if (!useNativeCanal2) return;
+    if (!useNativeExtractor || nativeCapturedStream) return;
     try {
       window.LoveFlixNative?.setCanal2IntroActive?.(effectiveIsPlayingIntro);
     } catch {}
-  }, [useNativeCanal2, effectiveIsPlayingIntro]);
+  }, [useNativeExtractor, nativeCapturedStream, effectiveIsPlayingIntro]);
 
-  // Keep Android Canal 2 WebView bounds synced with #SuperCDNContainerVideo geometry
+  // Keep Android Extractor WebView bounds synced with #SuperCDNContainerVideo geometry (for fallback/challenge UI)
   useEffect(() => {
-    if (!useNativeCanal2) return;
+    if (!useNativeExtractor || nativeCapturedStream) return;
     const syncBounds = () => {
       const bounds = computeNormalizedElementBounds(videoStageRef.current, {
         visible: true,
@@ -938,14 +984,26 @@ export const StreamingPlayerModal: React.FC = () => {
       document.removeEventListener('fullscreenchange', syncBounds);
       document.removeEventListener('webkitfullscreenchange', syncBounds);
     };
-  }, [useNativeCanal2, isNativeFullscreen, shouldShowNativeFloatingControls]);
+  }, [useNativeExtractor, nativeCapturedStream, isNativeFullscreen, shouldShowNativeFloatingControls]);
 
-  // Handle callbacks dispatched from native Android Canal 2 WebView
+  // Handle callbacks dispatched from native Android Extractor WebView
   useEffect(() => {
-    if (!useNativeCanal2 || !activePlayer) return;
+    if (!useNativeExtractor || !activePlayer) return;
 
+    const onNativeStreamReady = (ev: Event) => {
+      const detail = (ev as CustomEvent<NativeCapturedStreamDetail>).detail;
+      if (!detail || !detail.streamUrl) return;
+      if (detail.channel && detail.channel !== activePlayer.channel) return;
+      nativeWaitIntroSessionRef.current = {
+        sessionId: detail.sessionId,
+        waitIntro: effectiveIsPlayingIntroRef.current,
+      };
+      setNativeCapturedStream(detail);
+      setIframeLoading(true);
+    };
     const onVideoAlive = () => setIframeLoading(false);
     const onChallengeVisible = () => setIframeLoading(false);
+    const onChallengeCleared = () => setIframeLoading(true);
     const onNativeClose = () => handleClosePlayer();
     const onNativeToggleFs = () => handleToggleFullscreen();
     const onNativeUnavailable = () => {
@@ -953,12 +1011,14 @@ export const StreamingPlayerModal: React.FC = () => {
         window.LoveFlixNative?.closeCanal2?.();
       } catch {}
       nativeCanal2ActiveKeyRef.current = null;
+      setNativeCapturedStream(null);
+      const currentCh = activePlayer.channel;
       const pool =
         activeAvailableChannels && activeAvailableChannels.length > 0
           ? activeAvailableChannels
-          : ([1, 3] as Array<1 | 2 | 3>);
-      const nextChannel = pool.find((c) => c !== 2);
-      setActiveAvailableChannels((prev) => (prev ? prev.filter((c) => c !== 2) : prev));
+          : ([1, 2, 3] as Array<1 | 2 | 3>);
+      const nextChannel = pool.find((c) => c !== currentCh);
+      setActiveAvailableChannels((prev) => (prev ? prev.filter((c) => c !== currentCh) : prev));
       if (nextChannel) {
         switchPlayerChannel(nextChannel);
       } else {
@@ -966,21 +1026,25 @@ export const StreamingPlayerModal: React.FC = () => {
       }
     };
 
+    window.addEventListener('loveflix:native-stream-ready', onNativeStreamReady);
     window.addEventListener('loveflix:canal2-video-alive', onVideoAlive);
     window.addEventListener('loveflix:canal2-challenge-visible', onChallengeVisible);
+    window.addEventListener('loveflix:canal2-challenge-cleared', onChallengeCleared);
     window.addEventListener('loveflix:canal2-close', onNativeClose);
     window.addEventListener('loveflix:canal2-toggle-fullscreen', onNativeToggleFs);
     window.addEventListener('loveflix:canal2-unavailable', onNativeUnavailable);
 
     return () => {
+      window.removeEventListener('loveflix:native-stream-ready', onNativeStreamReady);
       window.removeEventListener('loveflix:canal2-video-alive', onVideoAlive);
       window.removeEventListener('loveflix:canal2-challenge-visible', onChallengeVisible);
+      window.removeEventListener('loveflix:canal2-challenge-cleared', onChallengeCleared);
       window.removeEventListener('loveflix:canal2-close', onNativeClose);
       window.removeEventListener('loveflix:canal2-toggle-fullscreen', onNativeToggleFs);
       window.removeEventListener('loveflix:canal2-unavailable', onNativeUnavailable);
     };
   }, [
-    useNativeCanal2,
+    useNativeExtractor,
     activePlayer,
     activeAvailableChannels,
     handleClosePlayer,
@@ -1000,36 +1064,69 @@ export const StreamingPlayerModal: React.FC = () => {
   // 1. FULLSCREEN IN-APP SUPERCDN PLAYER (100% Viewport + Native Fullscreen)
   // ==========================================================================
   if (activePlayer) {
-    const streamIdentityKey = `${activePlayer.id}-${activePlayer.imdbId || 'tmdb'}-${activePlayer.channel}-${activePlayer.season || 0}-${activePlayer.episode || 0}-${preferredAudio}-${preferredSubtitles}-${preferredQuality}`;
+    const isUsingCustomNativePlayer = Boolean(
+      useNativeExtractor && nativeCapturedStream && activePlayer.channel !== 1
+    );
+    const streamIdentityKey = `${activePlayer.id}-${activePlayer.imdbId || 'tmdb'}-${activePlayer.channel}-${activePlayer.season || 0}-${activePlayer.episode || 0}-${preferredAudio}-${preferredSubtitles}-${preferredQuality}-${nativeCapturedStream?.sessionId || 'direct'}`;
     if (waitIntroStreamKeyRef.current !== streamIdentityKey) {
       waitIntroStreamKeyRef.current = streamIdentityKey;
       waitIntroFlagRef.current = activePlayer.channel === 1 && effectiveIsPlayingIntro;
     }
 
-    const superCdnType = activePlayer.mediaType === 'tv' ? 'tvshow' : 'movie';
-    const streamParams = new URLSearchParams({
-      type: superCdnType,
-      imdb: activePlayer.imdbId || '',
-      tmdbId: String(activePlayer.id),
-      channel: String(activePlayer.channel),
-      audioPref: preferredAudio,
-      subPref: preferredSubtitles,
-      qualityPref: preferredQuality,
-    });
-    if (superCdnType === 'tvshow') {
-      streamParams.set('season', String(activePlayer.season || 1));
-      streamParams.set('episode', String(activePlayer.episode || 1));
-    }
-    if (activePlayer.channel === 1 && waitIntroFlagRef.current) {
-      streamParams.set('waitIntro', '1');
+    let streamSrc: string | null = null;
+    if (!resolvingActiveImdb) {
+      if (isUsingCustomNativePlayer && nativeCapturedStream) {
+        if (
+          !nativeWaitIntroSessionRef.current ||
+          nativeWaitIntroSessionRef.current.sessionId !== nativeCapturedStream.sessionId
+        ) {
+          nativeWaitIntroSessionRef.current = {
+            sessionId: nativeCapturedStream.sessionId,
+            waitIntro: effectiveIsPlayingIntro,
+          };
+        }
+        const nativeParams = new URLSearchParams({
+          src: nativeCapturedStream.streamUrl,
+          kind: nativeCapturedStream.streamKind,
+          audioPref: preferredAudio,
+          subPref: preferredSubtitles,
+          qualityPref: preferredQuality,
+          trimStart:
+            activePlayer.channel === 2 && !nativeCapturedStream.bumperStripped ? '10' : '0',
+        });
+        if (nativeCapturedStream.subtitles?.length) {
+          nativeParams.set('subs', JSON.stringify(nativeCapturedStream.subtitles));
+        }
+        if (nativeWaitIntroSessionRef.current.waitIntro) {
+          nativeParams.set('waitIntro', '1');
+        }
+        streamSrc = `/api/supercdn/native-player?${nativeParams.toString()}`;
+      } else if (!useNativeExtractor) {
+        const superCdnType = activePlayer.mediaType === 'tv' ? 'tvshow' : 'movie';
+        const streamParams = new URLSearchParams({
+          type: superCdnType,
+          imdb: activePlayer.imdbId || '',
+          tmdbId: String(activePlayer.id),
+          channel: String(activePlayer.channel),
+          audioPref: preferredAudio,
+          subPref: preferredSubtitles,
+          qualityPref: preferredQuality,
+        });
+        if (superCdnType === 'tvshow') {
+          streamParams.set('season', String(activePlayer.season || 1));
+          streamParams.set('episode', String(activePlayer.episode || 1));
+        }
+        if (activePlayer.channel === 1 && waitIntroFlagRef.current) {
+          streamParams.set('waitIntro', '1');
+        }
+        streamSrc = `/api/supercdn/stream?${streamParams.toString()}`;
+      }
     }
 
-    const streamSrc = !resolvingActiveImdb && !useNativeCanal2
-      ? `/api/supercdn/stream?${streamParams.toString()}`
-      : null;
-    const canPreloadBehindIntro = activePlayer.channel === 1 || activePlayer.channel === 2;
+    const canPreloadBehindIntro =
+      activePlayer.channel === 1 || activePlayer.channel === 2 || isUsingCustomNativePlayer;
     const shouldMountIframe =
-      !useNativeCanal2 &&
+      (!useNativeExtractor || isUsingCustomNativePlayer) &&
       Boolean(streamSrc && streamSrc.trim()) &&
       (!effectiveIsPlayingIntro || canPreloadBehindIntro);
 
@@ -1080,7 +1177,7 @@ export const StreamingPlayerModal: React.FC = () => {
           </div>
 
           <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {activePlayer.channel !== 1 && (
+            {activePlayer.channel !== 1 && !isUsingCustomNativePlayer && (
               <button
                 type="button"
                 onClick={() => setIframeFillZoom((prev) => !prev)}
@@ -1246,7 +1343,7 @@ export const StreamingPlayerModal: React.FC = () => {
                 isNativeFullscreen
                   ? 'w-full h-full'
                   : 'w-full aspect-video max-h-full landscape:aspect-auto landscape:h-full md:aspect-auto md:h-full'
-              } ${activePlayer.channel !== 1 && iframeFillZoom ? 'scale-[1.24]' : ''}`}
+              } ${activePlayer.channel !== 1 && !isUsingCustomNativePlayer && iframeFillZoom ? 'scale-[1.24]' : ''}`}
             >
               <iframe
                 ref={iframeRef}
@@ -1257,7 +1354,7 @@ export const StreamingPlayerModal: React.FC = () => {
                 height="100%"
                 scrolling="no"
                 frameBorder="0"
-                referrerPolicy={activePlayer.channel === 2 ? 'no-referrer' : undefined}
+                referrerPolicy={activePlayer.channel === 2 && !isUsingCustomNativePlayer ? 'no-referrer' : undefined}
                 onLoad={() => setIframeLoading(false)}
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
                 allowFullScreen

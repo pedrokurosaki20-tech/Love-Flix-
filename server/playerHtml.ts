@@ -725,12 +725,22 @@ export function renderDirectVideoHtml(
       };
 
       let initialStartPosition = -1;
+      let trimStartSec = 0;
+      let streamKindHint = '';
+      let trimRevealDone = false;
+      let applyingInternalTrimSeek = false;
       try {
         const initParams = new URLSearchParams(window.location.search);
         audioPref = initParams.get('audioPref') === 'original' ? 'original' : 'pt';
         const rawSubPref = initParams.get('subPref');
         subPref = rawSubPref === 'always' || rawSubPref === 'off' ? rawSubPref : 'auto';
         qualityPref = initParams.get('qualityPref') || 'auto';
+        streamKindHint = (initParams.get('kind') || '').toLowerCase();
+        const rawTrim = Number(initParams.get('trimStart'));
+        if (Number.isFinite(rawTrim) && rawTrim > 0) {
+          trimStartSec = Math.min(30, rawTrim);
+          video.style.opacity = '0';
+        }
         if (initParams.get('waitIntro') === '1') {
           holdingForIntro = true;
           video.autoplay = false;
@@ -739,7 +749,9 @@ export function renderDirectVideoHtml(
         const startAtRaw = Number(initParams.get('startAt'));
         const pausedParam = initParams.get('paused');
         if (Number.isFinite(startAtRaw) && startAtRaw > 0) {
-          initialStartPosition = startAtRaw;
+          initialStartPosition = trimStartSec + startAtRaw;
+        } else if (trimStartSec > 0) {
+          initialStartPosition = trimStartSec;
         }
         if ((Number.isFinite(startAtRaw) && startAtRaw > 0) || pausedParam === '1' || pausedParam === 'true') {
           pendingRemoteState = {
@@ -750,6 +762,39 @@ export function renderDirectVideoHtml(
           };
         }
       } catch {}
+
+      const getEffectiveTrimStart = () => {
+        if (!(trimStartSec > 0)) return 0;
+        const dur = Number.isFinite(video.duration) ? video.duration : 0;
+        if (dur > 0 && dur <= Math.max(60, trimStartSec * 3)) return 0;
+        return trimStartSec;
+      };
+
+      const toLogicalTime = (rawSec) => Math.max(0, (rawSec || 0) - getEffectiveTrimStart());
+
+      const toLogicalDuration = (rawDur) => {
+        if (!Number.isFinite(rawDur) || rawDur <= 0) return 0;
+        const trim = getEffectiveTrimStart();
+        return trim > 0 && rawDur > trim ? rawDur - trim : rawDur;
+      };
+
+      const clampRawTime = (rawSec) => {
+        const trim = getEffectiveTrimStart();
+        const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+        return Math.max(trim, Math.min(dur, Number.isFinite(rawSec) ? rawSec : trim));
+      };
+
+      const enforceTrimFloor = () => {
+        const trim = getEffectiveTrimStart();
+        if (trim > 0 && video.readyState >= 1 && (video.currentTime || 0) < trim - 0.15) {
+          applyingInternalTrimSeek = true;
+          try { video.currentTime = trim; } catch { applyingInternalTrimSeek = false; }
+        }
+        if (!trimRevealDone && (trim === 0 || (video.currentTime || 0) >= trim - 0.25)) {
+          trimRevealDone = true;
+          video.style.opacity = '1';
+        }
+      };
 
       postToParent({ type: 'LOVEFLIX_PLAYER_IFRAME_BOOT' });
 
@@ -861,10 +906,11 @@ export function renderDirectVideoHtml(
         }
 
         if (typeof cmd.positionSec === 'number' && Number.isFinite(cmd.positionSec) && cmd.positionSec >= 0) {
-          const drift = Math.abs((video.currentTime || 0) - cmd.positionSec);
+          const targetRaw = clampRawTime(getEffectiveTrimStart() + cmd.positionSec);
+          const drift = Math.abs((video.currentTime || 0) - targetRaw);
           const threshold = cmd.command === 'seek' ? 0.35 : 1.35;
           if (drift > threshold) {
-            try { video.currentTime = Math.max(0, cmd.positionSec); } catch {}
+            try { video.currentTime = targetRaw; } catch {}
           }
         }
 
@@ -892,6 +938,7 @@ export function renderDirectVideoHtml(
         if (d.type === 'LOVEFLIX_END_INTRO') {
           if (holdingForIntro) {
             holdingForIntro = false;
+            enforceTrimFloor();
             if (getBufferedAhead() >= MIN_START_BUFFER_SEC || streamEnded) {
               initialCushionDone = true;
             }
@@ -904,8 +951,8 @@ export function renderDirectVideoHtml(
         if (d.type === 'LOVEFLIX_PLAYER_GET_STATE') {
           postToParent({
             type: 'LOVEFLIX_PLAYER_STATE',
-            positionSec: video.currentTime || 0,
-            duration: Number.isFinite(video.duration) ? video.duration : 0,
+            positionSec: toLogicalTime(video.currentTime || 0),
+            duration: toLogicalDuration(video.duration),
             paused: Boolean(video.paused && !gatePaused),
             playbackRate: video.playbackRate || 1,
           });
@@ -975,16 +1022,19 @@ export function renderDirectVideoHtml(
 
       const updateTimelineUI = () => {
         const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+        const trim = getEffectiveTrimStart();
+        const logicalDur = toLogicalDuration(dur);
         const ct = video.currentTime || 0;
-        timeReadout.textContent = formatClock(ct) + ' / ' + formatClock(dur);
-        if (!isSeekingScrubber && dur > 0) {
-          const pct = Math.max(0, Math.min(100, (ct / dur) * 100));
+        const logicalCt = toLogicalTime(ct);
+        timeReadout.textContent = formatClock(logicalCt) + ' / ' + formatClock(logicalDur);
+        if (!isSeekingScrubber && logicalDur > 0) {
+          const pct = Math.max(0, Math.min(100, (logicalCt / logicalDur) * 100));
           scrubberProgress.style.width = pct + '%';
           scrubberThumb.style.left = pct + '%';
         }
-        if (dur > 0) {
+        if (logicalDur > 0) {
           const ahead = getBufferedAhead();
-          const bufPct = Math.max(0, Math.min(100, ((ct + ahead) / dur) * 100));
+          const bufPct = Math.max(0, Math.min(100, ((Math.max(0, ct - trim) + ahead) / logicalDur) * 100));
           scrubberBuffered.style.width = bufPct + '%';
         }
       };
@@ -1012,8 +1062,10 @@ export function renderDirectVideoHtml(
       };
 
       const seekRelative = (deltaSec) => {
+        const trim = getEffectiveTrimStart();
         const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
-        const next = Math.max(0, Math.min(dur, (video.currentTime || 0) + deltaSec));
+        const base = Math.max(trim, video.currentTime || trim);
+        const next = Math.max(trim, Math.min(dur, base + deltaSec));
         try { video.currentTime = next; } catch {}
         updateTimelineUI();
         flashHud(deltaSec < 0 ? seekFlashLeft : seekFlashRight, (deltaSec > 0 ? '+' : '') + deltaSec + 's');
@@ -1094,13 +1146,15 @@ export function renderDirectVideoHtml(
       const seekFromClientX = (clientX, commit) => {
         const rect = scrubberWrap.getBoundingClientRect();
         const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-        if (!rect.width || !dur) return;
+        const trim = getEffectiveTrimStart();
+        const logicalDur = toLogicalDuration(dur);
+        if (!rect.width || !logicalDur) return;
         const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
         scrubberProgress.style.width = (frac * 100) + '%';
         scrubberThumb.style.left = (frac * 100) + '%';
-        timeReadout.textContent = formatClock(frac * dur) + ' / ' + formatClock(dur);
+        timeReadout.textContent = formatClock(frac * logicalDur) + ' / ' + formatClock(logicalDur);
         if (commit) {
-          try { video.currentTime = frac * dur; } catch {}
+          try { video.currentTime = clampRawTime(trim + frac * logicalDur); } catch {}
         }
       };
 
@@ -1228,12 +1282,21 @@ export function renderDirectVideoHtml(
       updateControlIcons();
 
       video.addEventListener('loadedmetadata', () => {
+        enforceTrimFloor();
+        if (!trimRevealDone) {
+          setTimeout(() => {
+            if (!trimRevealDone) {
+              trimRevealDone = true;
+              video.style.opacity = '1';
+            }
+          }, 1600);
+        }
         syncSubtitleTrackMode();
         updateControlIcons();
         updateTimelineUI();
         postToParent({
           type: 'LOVEFLIX_PLAYER_READY',
-          duration: Number.isFinite(video.duration) ? video.duration : 0,
+          duration: toLogicalDuration(video.duration),
         });
         if (pendingRemoteState) {
           const queued = pendingRemoteState;
@@ -1241,6 +1304,9 @@ export function renderDirectVideoHtml(
           applyRemoteCommandNow(queued);
         }
       });
+
+      video.addEventListener('canplay', enforceTrimFloor);
+      video.addEventListener('seeking', enforceTrimFloor);
 
       video.addEventListener('pause', () => {
         updateControlIcons();
@@ -1254,7 +1320,7 @@ export function renderDirectVideoHtml(
               type: 'LOVEFLIX_PLAYER_EVENT',
               action: 'pause',
               paused: true,
-              positionSec: video.currentTime || 0,
+              positionSec: toLogicalTime(video.currentTime || 0),
               playbackRate: video.playbackRate || 1,
             });
           }
@@ -1262,6 +1328,7 @@ export function renderDirectVideoHtml(
       });
 
       video.addEventListener('play', () => {
+        enforceTrimFloor();
         updateControlIcons();
         if (!gatePaused) {
           userPaused = false;
@@ -1277,7 +1344,7 @@ export function renderDirectVideoHtml(
               type: 'LOVEFLIX_PLAYER_EVENT',
               action: 'play',
               paused: false,
-              positionSec: video.currentTime || 0,
+              positionSec: toLogicalTime(video.currentTime || 0),
               playbackRate: video.playbackRate || 1,
             });
           }
@@ -1285,14 +1352,17 @@ export function renderDirectVideoHtml(
       });
 
       video.addEventListener('seeked', () => {
+        const wasInternalTrim = applyingInternalTrimSeek;
+        applyingInternalTrimSeek = false;
+        enforceTrimFloor();
         isInitialAutoplay = false;
         updateTimelineUI();
-        if (!applyingRemoteSync) {
+        if (!applyingRemoteSync && !wasInternalTrim) {
           postToParent({
             type: 'LOVEFLIX_PLAYER_EVENT',
             action: 'seek',
             paused: Boolean(video.paused && !gatePaused),
-            positionSec: video.currentTime || 0,
+            positionSec: toLogicalTime(video.currentTime || 0),
             playbackRate: video.playbackRate || 1,
           });
         }
@@ -1304,7 +1374,7 @@ export function renderDirectVideoHtml(
             type: 'LOVEFLIX_PLAYER_EVENT',
             action: 'ratechange',
             paused: Boolean(video.paused && !gatePaused),
-            positionSec: video.currentTime || 0,
+            positionSec: toLogicalTime(video.currentTime || 0),
             playbackRate: video.playbackRate || 1,
           });
         }
@@ -1312,13 +1382,14 @@ export function renderDirectVideoHtml(
 
       let lastReportedTimeAt = 0;
       video.addEventListener('timeupdate', () => {
+        enforceTrimFloor();
         updateTimelineUI();
         const now = Date.now();
         if (now - lastReportedTimeAt > 2000) {
           lastReportedTimeAt = now;
           postToParent({
             type: 'LOVEFLIX_PLAYER_TIME',
-            positionSec: video.currentTime || 0,
+            positionSec: toLogicalTime(video.currentTime || 0),
             paused: Boolean(video.paused && !gatePaused),
             playbackRate: video.playbackRate || 1,
           });
@@ -1373,7 +1444,12 @@ export function renderDirectVideoHtml(
         updateControlIcons();
       });
 
-      const isHlsSource = src.includes('.m3u8') || src.includes('/api/supercdn/hls-proxy');
+      const isHlsSource =
+        streamKindHint === 'hls' ||
+        (streamKindHint !== 'mp4' &&
+          (src.includes('.m3u8') ||
+            src.includes('/api/supercdn/hls-proxy') ||
+            src.includes('/__native_stream/master')));
 
       if (isHlsSource && window.Hls && window.Hls.isSupported()) {
         const LOOKAHEAD_WINDOW_SEC = 110;

@@ -10,9 +10,10 @@ import {
   inferSegmentContentType,
   getOrFetchCachedSegment,
   triggerServerReadAhead,
+  type SubtitleTrackItem,
 } from './hlsEngine.js';
 import { discoverCuratedDoramas } from './catalogAvailability.js';
-import { renderStatusHtml } from './playerHtml.js';
+import { renderStatusHtml, renderDirectVideoHtml } from './playerHtml.js';
 import {
   checkTitleChannelAvailability,
   checkTvSearchAvailability,
@@ -454,6 +455,65 @@ export function registerApiRoutes(app: Express): void {
           )
         );
     }
+  });
+
+  app.get('/api/supercdn/native-player', (req: Request, res: Response) => {
+    const rawSrc = typeof req.query.src === 'string' ? req.query.src.trim() : '';
+    const isValidNativeSrc =
+      rawSrc.startsWith('/__native_stream/') &&
+      !rawSrc.startsWith('//') &&
+      !/[\r\n\0]/.test(rawSrc);
+
+    if (!isValidNativeSrc) {
+      res
+        .status(400)
+        .setHeader('Content-Type', 'text/html; charset=utf-8')
+        .send(
+          renderStatusHtml(
+            'Fluxo de vídeo inválido',
+            'Selecione outro canal disponível no topo do reprodutor.'
+          )
+        );
+      return;
+    }
+
+    const validatedSubs: SubtitleTrackItem[] = [];
+    const rawSubs = typeof req.query.subs === 'string' ? req.query.subs : '';
+    if (rawSubs && rawSubs.length <= 4096) {
+      try {
+        const parsed = JSON.parse(rawSubs);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed.slice(0, 8)) {
+            if (!item || typeof item !== 'object') continue;
+            const subSrc = typeof item.src === 'string' ? item.src.trim() : '';
+            if (
+              !subSrc ||
+              (!subSrc.startsWith('/__native_stream/') && !subSrc.startsWith('/api/supercdn/')) ||
+              subSrc.startsWith('//') ||
+              /[\r\n\0]/.test(subSrc)
+            ) {
+              continue;
+            }
+            const rawLabel = typeof item.label === 'string' ? item.label.trim() : 'Português';
+            const rawLang = typeof item.lang === 'string' ? item.lang.trim() : 'pt';
+            validatedSubs.push({
+              src: subSrc,
+              label: rawLabel.slice(0, 40) || 'Português',
+              lang: /^[a-zA-Z0-9_-]{1,12}$/.test(rawLang) ? rawLang : 'pt',
+              isDefault: false,
+            });
+          }
+        }
+      } catch {
+        // ignore invalid subtitle metadata
+      }
+    }
+
+    res
+      .status(200)
+      .setHeader('Content-Type', 'text/html; charset=utf-8')
+      .setHeader('Cache-Control', 'no-store')
+      .send(renderDirectVideoHtml(rawSrc, validatedSubs, null));
   });
 
   app.options('/api/supercdn/hls-warm-batch', (_req: Request, res: Response) => {
