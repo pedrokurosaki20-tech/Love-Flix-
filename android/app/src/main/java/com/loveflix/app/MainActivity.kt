@@ -324,6 +324,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun getDefaultVideoPoster(): Bitmap {
+                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+            }
+
             override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
@@ -500,6 +504,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         c2.webChromeClient = object : WebChromeClient() {
+            override fun getDefaultVideoPoster(): Bitmap {
+                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+            }
+
             override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
@@ -759,6 +767,39 @@ class MainActivity : AppCompatActivity() {
                 canal2Active = true
                 canal2ExtractorMode = true
                 canal2UiMode = ExtractorUiMode.HIDDEN
+                canal2TargetUrl = url
+                canal2AudioPref = if (audioPref == "original") "original" else "pt"
+                canal2IntroPlaying = introPlaying
+                refreshCanal2DocumentStartScript(url)
+                applyCanal2Bounds(boundsJson)
+                canal2WrapperHtml = Canal2Automation.buildEmbedWrapperHtml(
+                    url,
+                    canal2AudioPref,
+                    canal2IntroPlaying
+                )
+                binding.canal2WebView.loadUrl(
+                    "${Canal2Automation.WRAPPER_PATH_PREFIX}?t=${System.currentTimeMillis()}"
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun openNativeFallbackPlayer(
+            channel: Int,
+            url: String,
+            audioPref: String,
+            introPlaying: Boolean,
+            boundsJson: String
+        ) {
+            if (!Canal2Automation.isAllowedCanal2Url(url)) return
+            val safeChannel = if (channel == 3) 3 else 2
+            runOnUiThread {
+                nativeStreamProxy.clearSession()
+                canal2StreamSessionId = null
+                canal2Channel = safeChannel
+                canal2Active = true
+                canal2ExtractorMode = false
+                canal2UiMode = ExtractorUiMode.FALLBACK_PLAYER
                 canal2TargetUrl = url
                 canal2AudioPref = if (audioPref == "original") "original" else "pt"
                 canal2IntroPlaying = introPlaying

@@ -507,6 +507,8 @@ export function renderDirectVideoHtml(
 
       if (poster) {
         video.poster = poster;
+      } else {
+        video.poster = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
       }
 
       const ICON_PLAY = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
@@ -1380,10 +1382,69 @@ export function renderDirectVideoHtml(
         }
       });
 
+      const isNativeProxyStream = src.includes('/__native_stream/');
+      let nativeNoVideoTimer = null;
+      let nativeNoVideoSent = false;
+
+      const cancelNativeNoVideoWatchdog = () => {
+        if (nativeNoVideoTimer) {
+          clearTimeout(nativeNoVideoTimer);
+          nativeNoVideoTimer = null;
+        }
+      };
+
+      const triggerNativeNoVideoFallback = () => {
+        if (nativeNoVideoSent || !isNativeProxyStream) return;
+        nativeNoVideoSent = true;
+        cancelNativeNoVideoWatchdog();
+        try { video.pause(); } catch {}
+        if (activeHls) {
+          try { activeHls.destroy(); } catch {}
+          activeHls = null;
+        }
+        spinner.classList.add('hidden');
+        postToParent({ type: 'LOVEFLIX_NATIVE_NO_VIDEO' });
+      };
+
+      const checkNativeVideoFrameHealth = () => {
+        if (!isNativeProxyStream || nativeNoVideoSent) return;
+        if ((video.videoWidth || 0) > 0 && (video.videoHeight || 0) > 0) {
+          cancelNativeNoVideoWatchdog();
+          return;
+        }
+        if (!holdingForIntro && !gatePaused && !video.paused && (video.currentTime || 0) >= 0.1) {
+          if (!nativeNoVideoTimer) {
+            nativeNoVideoTimer = setTimeout(() => {
+              nativeNoVideoTimer = null;
+              if (
+                !nativeNoVideoSent &&
+                !holdingForIntro &&
+                !gatePaused &&
+                !video.paused &&
+                ((video.videoWidth || 0) === 0 || (video.videoHeight || 0) === 0)
+              ) {
+                triggerNativeNoVideoFallback();
+              }
+            }, 3000);
+          }
+        } else {
+          cancelNativeNoVideoWatchdog();
+        }
+      };
+
+      video.addEventListener('pause', cancelNativeNoVideoWatchdog);
+      video.addEventListener('loadeddata', checkNativeVideoFrameHealth);
+      video.addEventListener('error', () => {
+        if (isNativeProxyStream && !activeHls) {
+          triggerNativeNoVideoFallback();
+        }
+      });
+
       let lastReportedTimeAt = 0;
       video.addEventListener('timeupdate', () => {
         enforceTrimFloor();
         updateTimelineUI();
+        checkNativeVideoFrameHealth();
         const now = Date.now();
         if (now - lastReportedTimeAt > 2000) {
           lastReportedTimeAt = now;
@@ -1402,6 +1463,7 @@ export function renderDirectVideoHtml(
         if (!gatePaused) {
           hideSpinner();
         }
+        checkNativeVideoFrameHealth();
       });
 
       video.addEventListener('progress', () => {
@@ -1772,6 +1834,10 @@ export function renderDirectVideoHtml(
               hls.recoverMediaError();
               return;
             }
+          }
+          if (isNativeProxyStream) {
+            triggerNativeNoVideoFallback();
+            return;
           }
           try {
             if (window.parent && window.parent !== window) {

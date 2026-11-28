@@ -99,6 +99,7 @@ export const StreamingPlayerModal: React.FC = () => {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const remoteNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nativeCanal2ActiveKeyRef = useRef<string | null>(null);
+  const nativeTargetUrlRef = useRef<{ channel: 2 | 3; url: string } | null>(null);
   const nativeWaitIntroSessionRef = useRef<{ sessionId: string; waitIntro: boolean } | null>(null);
   const isNativeFullscreenRef = useRef(false);
   isNativeFullscreenRef.current = isNativeFullscreen;
@@ -798,6 +799,7 @@ export const StreamingPlayerModal: React.FC = () => {
       window.LoveFlixNative?.setNativeFullscreen?.(false);
     } catch {}
     nativeCanal2ActiveKeyRef.current = null;
+    nativeTargetUrlRef.current = null;
     nativeWaitIntroSessionRef.current = null;
     setNativeCapturedStream(null);
     setIsPlayingIntro(false);
@@ -837,6 +839,7 @@ export const StreamingPlayerModal: React.FC = () => {
   // Native Android Extractor Bridge (Canal 2 & Canal 3): extracts stream into custom player, with invisible Turnstile / auto-server selection
   useEffect(() => {
     setNativeCapturedStream(null);
+    nativeTargetUrlRef.current = null;
     nativeWaitIntroSessionRef.current = null;
 
     if (!useNativeExtractor || !activePlayer || resolvingActiveImdb) {
@@ -892,6 +895,7 @@ export const StreamingPlayerModal: React.FC = () => {
         }
 
         nativeCanal2ActiveKeyRef.current = nativeKey;
+        nativeTargetUrlRef.current = { channel: activeChannel, url: res.url };
         const bounds = computeNormalizedElementBounds(videoStageRef.current, {
           visible: true,
           showFloatingControls: shouldShowNativeFloatingControls(),
@@ -927,6 +931,7 @@ export const StreamingPlayerModal: React.FC = () => {
         } catch {}
         nativeCanal2ActiveKeyRef.current = null;
       }
+      nativeTargetUrlRef.current = null;
     };
   }, [
     useNativeExtractor,
@@ -1026,6 +1031,37 @@ export const StreamingPlayerModal: React.FC = () => {
       }
     };
 
+    const onNativeNoVideoMessage = (ev: MessageEvent) => {
+      const d = ev.data;
+      if (!d || typeof d !== 'object' || d.type !== 'LOVEFLIX_NATIVE_NO_VIDEO') return;
+      const target = nativeTargetUrlRef.current;
+      if (
+        target &&
+        target.channel === activePlayer.channel &&
+        typeof window.LoveFlixNative?.openNativeFallbackPlayer === 'function'
+      ) {
+        nativeWaitIntroSessionRef.current = null;
+        setNativeCapturedStream(null);
+        setIframeLoading(true);
+        const bounds = computeNormalizedElementBounds(videoStageRef.current, {
+          visible: true,
+          showFloatingControls: shouldShowNativeFloatingControls(),
+        });
+        try {
+          window.LoveFlixNative.openNativeFallbackPlayer(
+            target.channel,
+            target.url,
+            preferredAudio,
+            effectiveIsPlayingIntroRef.current,
+            JSON.stringify(bounds)
+          );
+          return;
+        } catch {}
+      }
+      onNativeUnavailable();
+    };
+
+    window.addEventListener('message', onNativeNoVideoMessage);
     window.addEventListener('loveflix:native-stream-ready', onNativeStreamReady);
     window.addEventListener('loveflix:canal2-video-alive', onVideoAlive);
     window.addEventListener('loveflix:canal2-challenge-visible', onChallengeVisible);
@@ -1035,6 +1071,7 @@ export const StreamingPlayerModal: React.FC = () => {
     window.addEventListener('loveflix:canal2-unavailable', onNativeUnavailable);
 
     return () => {
+      window.removeEventListener('message', onNativeNoVideoMessage);
       window.removeEventListener('loveflix:native-stream-ready', onNativeStreamReady);
       window.removeEventListener('loveflix:canal2-video-alive', onVideoAlive);
       window.removeEventListener('loveflix:canal2-challenge-visible', onChallengeVisible);
@@ -1047,8 +1084,10 @@ export const StreamingPlayerModal: React.FC = () => {
     useNativeExtractor,
     activePlayer,
     activeAvailableChannels,
+    preferredAudio,
     handleClosePlayer,
     handleToggleFullscreen,
+    shouldShowNativeFloatingControls,
     switchPlayerChannel,
   ]);
 

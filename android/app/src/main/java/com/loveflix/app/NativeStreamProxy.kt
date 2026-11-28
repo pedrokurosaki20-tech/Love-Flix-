@@ -207,10 +207,18 @@ class NativeStreamProxy {
             val text = bytes.toString(Charsets.UTF_8)
             if (!text.trimStart().startsWith("#EXTM3U")) return null
 
+            val resolvedUrl = conn.url?.toString() ?: candidateUrl
             var strippedBumper = false
             var finalManifestText = text
             val isMaster = text.contains("#EXT-X-STREAM-INF")
-            if (!isMaster) {
+            if (isMaster) {
+                if (!hasAnyVideoVariant(text)) {
+                    return null
+                }
+            } else {
+                if (looksLikeAudioOnlyMediaPlaylist(resolvedUrl, text)) {
+                    return null
+                }
                 val analysis = analyzeMediaPlaylist(text)
                 if (analysis.totalDurationSec in 0.1..44.9) {
                     // Too short: likely an ad, bumper, or selo pre-roll clip
@@ -225,7 +233,7 @@ class NativeStreamProxy {
             return commitCapture(
                 session = session,
                 sid = sid,
-                url = conn.url?.toString() ?: candidateUrl,
+                url = resolvedUrl,
                 kind = "hls",
                 headers = headers,
                 cookieHeader = cookieHeader,
@@ -353,7 +361,7 @@ class NativeStreamProxy {
 
         return when (path) {
             "/__native_stream/master.m3u8" -> serveRootManifest(session)
-            "/__native_stream/hls" -> serveHlsSubresource(session, uri)
+            "/__native_stream/hls" -> serveHlsSubresource(session, uri, request)
             "/__native_stream/media.mp4" -> serveDirectMedia(session, request)
             "/__native_stream/sub.vtt" -> serveSubtitle(session, uri)
             else -> errorResponse(404, "Not Found")
@@ -390,11 +398,22 @@ class NativeStreamProxy {
         )
     }
 
-    private fun serveHlsSubresource(session: SessionState, uri: Uri): WebResourceResponse {
+    private fun serveHlsSubresource(
+        session: SessionState,
+        uri: Uri,
+        request: WebResourceRequest
+    ): WebResourceResponse {
         val targetUrl = uri.getQueryParameter("u") ?: return errorResponse(400, "Missing target")
         val kind = uri.getQueryParameter("kind") ?: "segment"
         if (!isSafeExternalHttpUrl(targetUrl) || AdBlocker.isBlockedUrl(targetUrl, false)) {
             return errorResponse(403, "Forbidden")
+        }
+
+        var rangeHeader: String? = null
+        request.requestHeaders?.forEach { (k, v) ->
+            if (k.equals("range", ignoreCase = true) && !v.isNullOrBlank()) {
+                rangeHeader = v
+            }
         }
 
         return try {
@@ -402,19 +421,19 @@ class NativeStreamProxy {
                 targetUrl,
                 session.headers,
                 resolveCookieHeader(targetUrl, session.cookieHeader),
-                rangeHeader = null,
+                rangeHeader = if (kind == "manifest") null else rangeHeader,
                 timeoutMs = 15000
             )
             val status = conn.responseCode
-            if (status !in 200..299) {
+            if (status !in 200..299 && status != 206) {
                 conn.disconnect()
                 return errorResponse(502, "Upstream $status")
             }
 
             val ct = (conn.contentType ?: "").lowercase(Locale.ROOT)
+            val targetPath = try { Uri.parse(targetUrl).path?.lowercase(Locale.ROOT) ?: "" } catch (_: Exception) { "" }
             val expectsManifest = kind == "manifest" ||
-                targetUrl.lowercase(Locale.ROOT).contains(".m3u8") ||
-                ct.contains("mpegurl")
+                (kind != "segment" && kind != "key" && (targetPath.endsWith(".m3u8") || ct.contains("mpegurl")))
 
             if (expectsManifest) {
                 val bytes = readBoundedBytes(conn.inputStream, 3 * 1024 * 1024)
@@ -455,19 +474,24 @@ class NativeStreamProxy {
                 ct.contains("mp4") -> "video/mp4"
                 ct.contains("mpegurl") -> "application/vnd.apple.mpegurl"
                 ct.isNotBlank() -> ct.substringBefore(";").trim()
-                targetUrl.lowercase(Locale.ROOT).contains(".m4s") -> "video/iso.segment"
+                targetPath.endsWith(".m4s") -> "video/iso.segment"
+                targetPath.endsWith(".mp4") || targetPath.endsWith(".m4v") -> "video/mp4"
+                targetPath.endsWith(".m4a") || targetPath.endsWith(".aac") -> "audio/mp4"
                 else -> "video/mp2t"
             }
             val respHeaders = corsHeaders().apply {
+                put("Accept-Ranges", "bytes")
+                conn.getHeaderField("Content-Range")?.let { put("Content-Range", it) }
                 val len = conn.contentLengthLong
                 if (len > 0) put("Content-Length", len.toString())
-                put("Cache-Control", "public, max-age=300")
+                put("Cache-Control", if (status == 206) "no-store" else "public, max-age=300")
             }
+            val reason = if (status == 206) "Partial Content" else "OK"
             WebResourceResponse(
                 mime,
                 null,
-                200,
-                "OK",
+                status,
+                reason,
                 respHeaders,
                 ConnectionClosingInputStream(conn.inputStream, conn)
             )
@@ -559,8 +583,10 @@ class NativeStreamProxy {
         }
         val hasPtAudio = audioLines.any { isPtAudioLine(it) }
         val hasOriginalAudio = audioLines.any { !isPtAudioLine(it) }
+        val stripAudioVariants = hasAnyVideoVariant(manifestText)
         var selectedOriginal = false
         var nextBareIsVariant = false
+        var skipNextVariantUri = false
 
         val out = StringBuilder(manifestText.length + 1024)
         for (rawLine in lines) {
@@ -572,9 +598,15 @@ class NativeStreamProxy {
 
             if (trimmed.startsWith("#")) {
                 if (trimmed.startsWith("#EXT-X-STREAM-INF:")) {
+                    if (stripAudioVariants && isAudioOnlyStreamInf(trimmed)) {
+                        skipNextVariantUri = true
+                        continue
+                    }
+                    skipNextVariantUri = false
                     nextBareIsVariant = true
                 } else if (trimmed.startsWith("#EXTINF:")) {
                     nextBareIsVariant = false
+                    skipNextVariantUri = false
                 }
 
                 var updated = rawLine
@@ -598,6 +630,11 @@ class NativeStreamProxy {
 
                 updated = rewriteTagUriAttributes(updated, manifestUrl, session)
                 out.append(updated).append('\n')
+                continue
+            }
+
+            if (skipNextVariantUri) {
+                skipNextVariantUri = false
                 continue
             }
 
@@ -699,6 +736,51 @@ class NativeStreamProxy {
             Regex("NAME=\"[^\"]*(Portug|Dublado|Brasil)", RegexOption.IGNORE_CASE).containsMatchIn(line)
     }
 
+    private fun hasAnyVideoVariant(manifestText: String): Boolean {
+        val streamInfLines = manifestText.split(Regex("\\r?\\n"))
+            .map { it.trim() }
+            .filter { it.startsWith("#EXT-X-STREAM-INF:") }
+        if (streamInfLines.isEmpty()) return false
+        return streamInfLines.any { !isAudioOnlyStreamInf(it) }
+    }
+
+    private fun isAudioOnlyStreamInf(line: String): Boolean {
+        val upper = line.uppercase(Locale.ROOT)
+        if (upper.contains("RESOLUTION=")) return false
+        val codecsMatch = Regex("CODECS=\"([^\"]+)\"", RegexOption.IGNORE_CASE).find(line) ?: return false
+        val codecs = codecsMatch.groupValues[1].lowercase(Locale.ROOT)
+        val hasVideoCodec = Regex("(avc1|avc3|hev1|hvc1|vp08|vp09|vp8|vp9|av01|mp4v|dvh1|dvhe)").containsMatchIn(codecs)
+        val hasAudioCodec = Regex("(mp4a|ac-3|ec-3|opus|vorbis|flac|mp3)").containsMatchIn(codecs)
+        return hasAudioCodec && !hasVideoCodec
+    }
+
+    private fun looksLikeAudioOnlyMediaPlaylist(playlistUrl: String, text: String): Boolean {
+        val path = try {
+            Uri.parse(playlistUrl).path?.lowercase(Locale.ROOT) ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+        if (Regex("(^|[/._-])(audio|aud|sound|mp4a|aac)([/._-]|$)").containsMatchIn(path)) {
+            return true
+        }
+        val sampleLines = text.split(Regex("\\r?\\n"))
+            .asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .take(8)
+            .toList()
+        if (sampleLines.isEmpty()) return false
+        return sampleLines.all { seg ->
+            val clean = seg.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
+            clean.endsWith(".aac") ||
+                clean.endsWith(".m4a") ||
+                clean.endsWith(".mp3") ||
+                clean.endsWith(".opus") ||
+                clean.endsWith(".ac3") ||
+                clean.endsWith(".ec3")
+        }
+    }
+
     private fun isLikelyStreamCandidate(rawUrl: String, hintKind: String?): Boolean {
         if (!isSafeExternalHttpUrl(rawUrl)) return false
         if (AdBlocker.isBlockedUrl(rawUrl, false)) return false
@@ -717,8 +799,13 @@ class NativeStreamProxy {
             return false
         }
 
-        // Ignore obvious static UI assets, images, fonts, and individual media segments
-        if (NON_STREAM_EXTENSIONS.any { path.endsWith(it) }) {
+        // Ignore obvious static binary assets, images, fonts, and individual media segments.
+        // Note: if JS confirmed #EXTM3U content (hintKind == "hls"), allow obfuscated .txt/.css/.js/.html playlist URLs.
+        if (hintKind == "hls") {
+            if (HLS_CONFIRMED_IGNORED_EXTENSIONS.any { path.endsWith(it) }) {
+                return false
+            }
+        } else if (NON_STREAM_EXTENSIONS.any { path.endsWith(it) }) {
             return false
         }
 
@@ -920,10 +1007,16 @@ class NativeStreamProxy {
 
         private val URI_ATTR_PATTERN = Pattern.compile("URI=\"([^\"]+)\"")
 
+        private val HLS_CONFIRMED_IGNORED_EXTENSIONS = listOf(
+            ".png", ".jpg", ".jpeg", ".gif", ".webp",
+            ".svg", ".ico", ".woff", ".woff2", ".ttf", ".eot", ".ts", ".m4s",
+            ".aac", ".m4a", ".mp3", ".opus", ".vtt", ".srt"
+        )
+
         private val NON_STREAM_EXTENSIONS = listOf(
             ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp",
             ".svg", ".ico", ".woff", ".woff2", ".ttf", ".eot", ".ts", ".m4s",
-            ".vtt", ".srt", ".html", ".htm", ".xml"
+            ".aac", ".m4a", ".mp3", ".opus", ".vtt", ".srt", ".html", ".htm", ".xml"
         )
 
         private val BUMPER_URL_HINTS = listOf(

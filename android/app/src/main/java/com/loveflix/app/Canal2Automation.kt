@@ -286,19 +286,44 @@ object Canal2Automation {
                                         if (!res || !res.ok) return;
                                         var finalUrl = res.url || reqUrl;
                                         var ct = '';
-                                        try { ct = (res.headers && res.headers.get('content-type') || '').toLowerCase(); } catch (e) {}
+                                        var cl = 0;
+                                        try {
+                                            ct = (res.headers && res.headers.get('content-type') || '').toLowerCase();
+                                            cl = parseInt((res.headers && res.headers.get('content-length')) || '0', 10) || 0;
+                                        } catch (e) {}
                                         if (ct.indexOf('mpegurl') !== -1 || /\.m3u8(\?|$)/i.test(finalUrl)) {
                                             reportStreamCandidate(finalUrl, 'hls');
                                         } else if (ct.indexOf('video/') === 0 || /\.(mp4|webm|mkv)(\?|$)/i.test(finalUrl)) {
                                             reportStreamCandidate(finalUrl, 'mp4');
                                         } else if (ct.indexOf('text/vtt') !== -1 || /\.(vtt|srt)(\?|$)/i.test(finalUrl)) {
                                             reportSubtitleCandidate(finalUrl, '', '');
-                                        } else if (ct.indexOf('text/') === 0 && typeof res.clone === 'function') {
-                                            res.clone().text().then(function(txt) {
-                                                if (txt && txt.trimStart().indexOf('#EXTM3U') === 0) {
-                                                    reportStreamCandidate(finalUrl, 'hls');
-                                                }
-                                            }).catch(function() {});
+                                        } else if (
+                                            typeof res.clone === 'function' &&
+                                            ct.indexOf('audio/') !== 0 &&
+                                            ct.indexOf('image/') !== 0 &&
+                                            ct.indexOf('font/') !== 0 &&
+                                            !/\.(ts|m4s|aac|m4a|mp3|opus|png|jpe?g|webp|gif|svg|woff2?)(\?|$)/i.test(finalUrl) &&
+                                            (cl === 0 || cl <= 2097152)
+                                        ) {
+                                            var cloned = res.clone();
+                                            if (cloned.body && typeof cloned.body.getReader === 'function' && typeof TextDecoder === 'function') {
+                                                var reader = cloned.body.getReader();
+                                                reader.read().then(function(chunk) {
+                                                    try { reader.cancel(); } catch (e) {}
+                                                    if (chunk && chunk.value) {
+                                                        var head = new TextDecoder('utf-8', { fatal: false }).decode(chunk.value.slice(0, 64));
+                                                        if (head && head.trimStart().indexOf('#EXTM3U') === 0) {
+                                                            reportStreamCandidate(finalUrl, 'hls');
+                                                        }
+                                                    }
+                                                }).catch(function() {});
+                                            } else if (ct === '' || ct.indexOf('text/') === 0 || ct.indexOf('octet-stream') !== -1 || ct.indexOf('json') !== -1) {
+                                                cloned.text().then(function(txt) {
+                                                    if (txt && txt.trimStart().indexOf('#EXTM3U') === 0) {
+                                                        reportStreamCandidate(finalUrl, 'hls');
+                                                    }
+                                                }).catch(function() {});
+                                            }
                                         }
                                     }).catch(function() {});
                                 } catch (e) {}

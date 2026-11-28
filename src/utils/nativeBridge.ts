@@ -37,6 +37,13 @@ export interface LoveFlixNativeBridge {
     introPlaying: boolean,
     boundsJson: string
   ) => void;
+  openNativeFallbackPlayer?: (
+    channel: number,
+    url: string,
+    audioPref: string,
+    introPlaying: boolean,
+    boundsJson: string
+  ) => void;
   updateCanal2Bounds?: (boundsJson: string) => void;
   setCanal2IntroActive?: (introPlaying: boolean) => void;
   setNativeFullscreen?: (fullscreen: boolean) => void;
