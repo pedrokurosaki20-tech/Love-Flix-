@@ -41,7 +41,8 @@ class NativeStreamProxy {
     private class SessionState(
         val sessionId: String,
         val channel: Int,
-        val audioPref: String
+        val audioPref: String,
+        val userAgent: String
     ) {
         @Volatile var capturedUrl: String? = null
         @Volatile var streamKind: String? = null
@@ -49,7 +50,7 @@ class NativeStreamProxy {
         @Volatile var cookieHeader: String = ""
         @Volatile var prefetchedManifestText: String? = null
         @Volatile var bumperStripped: Boolean = false
-        val probedUrls = ConcurrentHashMap.newKeySet<String>()
+        val probeAttempts = ConcurrentHashMap<String, Int>()
         val subtitles = mutableListOf<SubtitleItem>()
         val subtitleUrlSet = mutableSetOf<String>()
     }
@@ -58,11 +59,14 @@ class NativeStreamProxy {
     @Volatile
     private var activeSession: SessionState? = null
 
-    fun startSession(channel: Int, audioPref: String): String {
+    fun startSession(channel: Int, audioPref: String, userAgent: String? = null): String {
         val sid = UUID.randomUUID().toString()
         val safeAudio = if (audioPref == "original") "original" else "pt"
+        val cleanUa = userAgent
+            ?.takeIf { it.isNotBlank() && !it.contains('\r') && !it.contains('\n') && it.length <= 512 }
+            ?: DEFAULT_USER_AGENT
         synchronized(lock) {
-            activeSession = SessionState(sid, channel, safeAudio)
+            activeSession = SessionState(sid, channel, safeAudio, cleanUa)
         }
         return sid
     }
@@ -149,9 +153,19 @@ class NativeStreamProxy {
         if (!session.capturedUrl.isNullOrBlank()) return null
 
         if (!isLikelyStreamCandidate(candidateUrl, hintKind)) return null
-        if (!session.probedUrls.add(candidateUrl)) return null
 
-        val cleanHeaders = sanitizeHeaders(headers)
+        val attemptNum = session.probeAttempts.compute(candidateUrl) { _, cur ->
+            val next = (cur ?: 0) + 1
+            if (next > 2) cur else next
+        } ?: 99
+        val hasRichHeaders = headers.keys.any {
+            it.equals("referer", true) || it.equals("origin", true)
+        }
+        if (attemptNum > 2 || (attemptNum == 2 && !hasRichHeaders)) {
+            return null
+        }
+
+        val cleanHeaders = sanitizeHeaders(headers, session.userAgent)
         val mergedCookie = resolveCookieHeader(candidateUrl, cookieHeader)
         val lower = candidateUrl.lowercase(Locale.ROOT)
         val expectHls = hintKind == "hls" || lower.contains(".m3u8") || lower.contains("m3u8")
@@ -181,25 +195,30 @@ class NativeStreamProxy {
             val status = conn.responseCode
             if (status !in 200..299) return null
             val contentType = (conn.contentType ?: "").lowercase(Locale.ROOT)
-            val looksHlsType = contentType.contains("mpegurl") ||
-                contentType.contains("text/") ||
-                contentType.contains("application/octet-stream") ||
-                candidateUrl.lowercase(Locale.ROOT).contains(".m3u8")
-            if (!looksHlsType) {
-                if (contentType.startsWith("video/")) {
-                    val len = parseTotalLength(conn)
-                    if (len in 1L..2_499_999L) return null
-                    return commitCapture(
-                        session = session,
-                        sid = sid,
-                        url = conn.url?.toString() ?: candidateUrl,
-                        kind = "mp4",
-                        headers = headers,
-                        cookieHeader = cookieHeader,
-                        prefetchedManifest = null,
-                        bumperStripped = false
-                    )
-                }
+
+            if (contentType.startsWith("video/")) {
+                val len = parseTotalLength(conn)
+                if (len in 1L..2_499_999L) return null
+                return commitCapture(
+                    session = session,
+                    sid = sid,
+                    url = conn.url?.toString() ?: candidateUrl,
+                    kind = "mp4",
+                    headers = headers,
+                    cookieHeader = cookieHeader,
+                    prefetchedManifest = null,
+                    bumperStripped = false
+                )
+            }
+
+            if (
+                contentType.startsWith("image/") ||
+                contentType.startsWith("font/") ||
+                contentType.startsWith("audio/") ||
+                contentType.contains("text/css") ||
+                contentType.contains("javascript") ||
+                contentType.contains("text/html")
+            ) {
                 return null
             }
 
@@ -219,9 +238,10 @@ class NativeStreamProxy {
                 if (looksLikeAudioOnlyMediaPlaylist(resolvedUrl, text)) {
                     return null
                 }
+                val isVod = text.contains("#EXT-X-ENDLIST")
                 val analysis = analyzeMediaPlaylist(text)
-                if (analysis.totalDurationSec in 0.1..44.9) {
-                    // Too short: likely an ad, bumper, or selo pre-roll clip
+                if (isVod && analysis.totalDurationSec in 0.1..44.9) {
+                    // Too short VOD: likely an ad, bumper, or selo pre-roll clip
                     return null
                 }
                 if (analysis.bumperTrimmedText != null) {
@@ -818,7 +838,13 @@ class NativeStreamProxy {
         return path.contains(".m3u8") ||
             path.contains(".mp4") ||
             path.contains(".webm") ||
-            lower.contains(".m3u8?") ||
+            path.contains(".mkv") ||
+            path.contains(".txt") ||
+            lower.contains("m3u8") ||
+            lower.contains("/hls/") ||
+            lower.contains("playlist") ||
+            lower.contains("manifest") ||
+            lower.contains("master") ||
             lower.contains("mime=application/vnd.apple.mpegurl")
     }
 
@@ -860,15 +886,29 @@ class NativeStreamProxy {
         }
     }
 
-    private fun sanitizeHeaders(raw: Map<String, String>): Map<String, String> {
+    private fun sanitizeHeaders(raw: Map<String, String>, defaultUa: String = DEFAULT_USER_AGENT): Map<String, String> {
         val out = LinkedHashMap<String, String>()
+        var hasUa = false
         for ((k, v) in raw) {
             val lk = k.lowercase(Locale.ROOT)
-            if (lk == "referer" || lk == "origin" || lk == "user-agent") {
+            if (
+                lk == "referer" ||
+                lk == "origin" ||
+                lk == "user-agent" ||
+                lk == "accept-language" ||
+                lk == "authorization" ||
+                lk == "sec-ch-ua" ||
+                lk == "sec-ch-ua-mobile" ||
+                lk == "sec-ch-ua-platform"
+            ) {
                 if (!v.contains('\r') && !v.contains('\n') && v.length <= 1024) {
                     out[k] = v
+                    if (lk == "user-agent") hasUa = true
                 }
             }
+        }
+        if (!hasUa && defaultUa.isNotBlank()) {
+            out["User-Agent"] = defaultUa
         }
         return out
     }
@@ -907,6 +947,12 @@ class NativeStreamProxy {
             }
             headers.entries.firstOrNull { it.key.equals("origin", true) }?.value?.let {
                 setRequestProperty("Origin", it)
+            }
+            headers.entries.firstOrNull { it.key.equals("accept-language", true) }?.value?.let {
+                setRequestProperty("Accept-Language", it)
+            }
+            headers.entries.firstOrNull { it.key.equals("authorization", true) }?.value?.let {
+                setRequestProperty("Authorization", it)
             }
             if (cookieHeader.isNotBlank()) {
                 setRequestProperty("Cookie", cookieHeader)

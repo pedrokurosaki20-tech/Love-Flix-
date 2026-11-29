@@ -101,6 +101,8 @@ export const StreamingPlayerModal: React.FC = () => {
   const nativeCanal2ActiveKeyRef = useRef<string | null>(null);
   const nativeTargetUrlRef = useRef<{ channel: 2 | 3; url: string } | null>(null);
   const nativeWaitIntroSessionRef = useRef<{ sessionId: string; waitIntro: boolean } | null>(null);
+  const modalChannelUrlsRef = useRef<{ 2?: string; 3?: string }>({});
+  const activeChannelUrlsRef = useRef<{ key: string; urls: { 2?: string; 3?: string } } | null>(null);
   const isNativeFullscreenRef = useRef(false);
   isNativeFullscreenRef.current = isNativeFullscreen;
 
@@ -292,6 +294,7 @@ export const StreamingPlayerModal: React.FC = () => {
       setModalAvailableChannels(null);
       setCheckingModalChannels(false);
       setIsModalCinemaExclusive(false);
+      modalChannelUrlsRef.current = {};
       return;
     }
 
@@ -357,6 +360,7 @@ export const StreamingPlayerModal: React.FC = () => {
       })
       .then((info) => {
         if (cancelled) return;
+        modalChannelUrlsRef.current = info.channelUrls || {};
         setModalAvailableChannels(info.availableChannels);
       })
       .catch(() => {
@@ -442,6 +446,10 @@ export const StreamingPlayerModal: React.FC = () => {
       })
       .then((info) => {
         if (cancelled) return;
+        if (info.channelUrls) {
+          const cKey = `${activePlayer.mediaType}-${activePlayer.id}-${activePlayer.season || 0}-${activePlayer.episode || 0}`;
+          activeChannelUrlsRef.current = { key: cKey, urls: info.channelUrls };
+        }
         setActiveAvailableChannels(info.availableChannels);
       })
       .catch(() => {
@@ -504,6 +512,7 @@ export const StreamingPlayerModal: React.FC = () => {
       }
 
       if (d.type === 'LOVEFLIX_PLAYER_IFRAME_BOOT' || d.type === 'LOVEFLIX_PLAYER_READY') {
+        setIframeLoading(false);
         if (!effectiveIsPlayingIntro) {
           notifyIframeIntroEnded();
         }
@@ -760,6 +769,10 @@ export const StreamingPlayerModal: React.FC = () => {
     if (modalAvailableChannels) {
       setActiveAvailableChannels(modalAvailableChannels);
     }
+    const selKey = `${watchRequest.mediaType}-${watchRequest.id}-${watchRequest.mediaType === 'tv' ? watchRequest.season || 1 : 0}-${watchRequest.mediaType === 'tv' ? watchRequest.episode || 1 : 0}`;
+    if (modalChannelUrlsRef.current && (modalChannelUrlsRef.current[2] || modalChannelUrlsRef.current[3])) {
+      activeChannelUrlsRef.current = { key: selKey, urls: { ...modalChannelUrlsRef.current } };
+    }
 
     flushSync(() => {
       startPlayerSession({
@@ -854,73 +867,91 @@ export const StreamingPlayerModal: React.FC = () => {
 
     const activeChannel = activePlayer.channel as 2 | 3;
     const nativeKey = `${activeChannel}-${activePlayer.mediaType}-${activePlayer.id}-${activePlayer.imdbId || 'tmdb'}-${activePlayer.season || 0}-${activePlayer.episode || 0}-${preferredAudio}`;
+    const contentUrlKey = `${activePlayer.mediaType}-${activePlayer.id}-${activePlayer.season || 0}-${activePlayer.episode || 0}`;
     const controller = new AbortController();
     let cancelled = false;
 
+    const launchNativeChannel = (targetUrl: string) => {
+      if (cancelled || !targetUrl) {
+        if (!cancelled) setIframeLoading(false);
+        return;
+      }
+      nativeCanal2ActiveKeyRef.current = nativeKey;
+      nativeTargetUrlRef.current = { channel: activeChannel, url: targetUrl };
+      const bounds = computeNormalizedElementBounds(videoStageRef.current, {
+        visible: true,
+        showFloatingControls: shouldShowNativeFloatingControls(),
+      });
+      const introNow = effectiveIsPlayingIntroRef.current;
+      if (typeof window.LoveFlixNative?.openNativeChannel === 'function') {
+        window.LoveFlixNative.openNativeChannel(
+          activeChannel,
+          targetUrl,
+          preferredAudio,
+          introNow,
+          JSON.stringify(bounds)
+        );
+      } else if (activeChannel === 2) {
+        window.LoveFlixNative?.openCanal2?.(
+          targetUrl,
+          preferredAudio,
+          introNow,
+          JSON.stringify(bounds)
+        );
+      }
+    };
+
     setIframeLoading(true);
 
-    resolveExternalChannelDirectStream({
-      mediaType: activePlayer.mediaType,
-      id: activePlayer.id,
-      imdbId: activePlayer.imdbId,
-      season: activePlayer.season,
-      episode: activePlayer.episode,
-      channel: activeChannel,
-      audioPref: preferredAudio,
-      signal: controller.signal,
-    })
-      .then((res) => {
-        if (cancelled) return;
-        if (!res.available) {
-          const avail = activeAvailableChannelsRef.current;
-          const pool = avail && avail.length > 0 ? avail : ([1, 2, 3] as Array<1 | 2 | 3>);
-          const next = pool.find((c) => c !== activeChannel);
-          setActiveAvailableChannels((prev) => (prev ? prev.filter((c) => c !== activeChannel) : prev));
-          if (next) {
-            switchPlayerChannelRef.current(next);
-          } else {
-            setActiveAvailableChannels([]);
-          }
-          return;
-        }
+    const prefetchedUrl =
+      activeChannelUrlsRef.current?.key === contentUrlKey
+        ? activeChannelUrlsRef.current.urls[activeChannel]
+        : undefined;
 
-        if (res.resolvedChannel !== activeChannel) {
-          switchPlayerChannelRef.current(res.resolvedChannel);
-          return;
-        }
-
-        if (!res.url) {
-          setIframeLoading(false);
-          return;
-        }
-
-        nativeCanal2ActiveKeyRef.current = nativeKey;
-        nativeTargetUrlRef.current = { channel: activeChannel, url: res.url };
-        const bounds = computeNormalizedElementBounds(videoStageRef.current, {
-          visible: true,
-          showFloatingControls: shouldShowNativeFloatingControls(),
-        });
-        const introNow = effectiveIsPlayingIntroRef.current;
-        if (typeof window.LoveFlixNative?.openNativeChannel === 'function') {
-          window.LoveFlixNative.openNativeChannel(
-            activeChannel,
-            res.url,
-            preferredAudio,
-            introNow,
-            JSON.stringify(bounds)
-          );
-        } else if (activeChannel === 2) {
-          window.LoveFlixNative?.openCanal2?.(
-            res.url,
-            preferredAudio,
-            introNow,
-            JSON.stringify(bounds)
-          );
-        }
+    if (prefetchedUrl) {
+      launchNativeChannel(prefetchedUrl);
+    } else {
+      resolveExternalChannelDirectStream({
+        mediaType: activePlayer.mediaType,
+        id: activePlayer.id,
+        imdbId: activePlayer.imdbId,
+        season: activePlayer.season,
+        episode: activePlayer.episode,
+        channel: activeChannel,
+        audioPref: preferredAudio,
+        signal: controller.signal,
       })
-      .catch(() => {
-        if (!cancelled) setIframeLoading(false);
-      });
+        .then((res) => {
+          if (cancelled) return;
+          if (!res.available) {
+            const avail = activeAvailableChannelsRef.current;
+            const pool = avail && avail.length > 0 ? avail : ([1, 2, 3] as Array<1 | 2 | 3>);
+            const next = pool.find((c) => c !== activeChannel);
+            setActiveAvailableChannels((prev) => (prev ? prev.filter((c) => c !== activeChannel) : prev));
+            if (next) {
+              switchPlayerChannelRef.current(next);
+            } else {
+              setActiveAvailableChannels([]);
+            }
+            return;
+          }
+
+          if (res.resolvedChannel !== activeChannel) {
+            switchPlayerChannelRef.current(res.resolvedChannel);
+            return;
+          }
+
+          if (!res.url) {
+            setIframeLoading(false);
+            return;
+          }
+
+          launchNativeChannel(res.url);
+        })
+        .catch(() => {
+          if (!cancelled) setIframeLoading(false);
+        });
+    }
 
     return () => {
       cancelled = true;
@@ -1163,7 +1194,10 @@ export const StreamingPlayerModal: React.FC = () => {
     }
 
     const canPreloadBehindIntro =
-      activePlayer.channel === 1 || activePlayer.channel === 2 || isUsingCustomNativePlayer;
+      activePlayer.channel === 1 ||
+      activePlayer.channel === 2 ||
+      activePlayer.channel === 3 ||
+      isUsingCustomNativePlayer;
     const shouldMountIframe =
       (!useNativeExtractor || isUsingCustomNativePlayer) &&
       Boolean(streamSrc && streamSrc.trim()) &&
@@ -1323,11 +1357,8 @@ export const StreamingPlayerModal: React.FC = () => {
           )}
 
           {(resolvingActiveImdb || iframeLoading) && !noPlayerChannelsAvailable && !effectiveIsPlayingIntro ? (
-            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-[#080808] pointer-events-none">
-              <Loader2 className="w-9 h-9 animate-spin text-[#E50914]" />
-              <p className="text-xs sm:text-sm font-semibold text-[#A1A1A1]">
-                Conectando ao Canal {activePlayer.channel}...
-              </p>
+            <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/90 pointer-events-none">
+              <Loader2 className="w-8 h-8 animate-spin text-[#E50914]" />
             </div>
           ) : null}
 

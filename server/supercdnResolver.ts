@@ -39,6 +39,10 @@ export interface ChannelAvailabilityReport {
     2: boolean;
     3: boolean;
   };
+  channelUrls?: {
+    2?: string;
+    3?: string;
+  };
 }
 
 interface ResolvedProviderOption {
@@ -1049,6 +1053,10 @@ export async function checkTitleChannelAvailability(params: {
     if (ch2Ok) availableChannels.push(2);
     if (ch3Ok) availableChannels.push(3);
 
+    const channelUrls: { 2?: string; 3?: string } = {};
+    if (ch2Ok && providers.slot2Url) channelUrls[2] = providers.slot2Url;
+    if (ch3Ok && providers.slot3Url) channelUrls[3] = providers.slot3Url;
+
     const report: ChannelAvailabilityReport = {
       availableChannels,
       recommendedChannel: availableChannels[0] ?? null,
@@ -1057,6 +1065,7 @@ export async function checkTitleChannelAvailability(params: {
         2: ch2Ok,
         3: ch3Ok,
       },
+      ...(Object.keys(channelUrls).length > 0 ? { channelUrls } : {}),
     };
 
     if (availabilityCache.size > 600) {

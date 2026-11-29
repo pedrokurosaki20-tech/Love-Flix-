@@ -447,19 +447,14 @@ class MainActivity : AppCompatActivity() {
                 val sid = canal2StreamSessionId
                 if (canal2Active && canal2ExtractorMode && !sid.isNullOrBlank() && !nativeStreamProxy.hasCapturedStream(sid)) {
                     val lower = url.lowercase(Locale.ROOT)
+                    val pathLower = request.url?.path?.lowercase(Locale.ROOT) ?: ""
                     val headers = request.requestHeaders ?: emptyMap()
                     if (lower.contains(".vtt") || lower.contains(".srt")) {
                         val cookie = try { CookieManager.getInstance().getCookie(url) } catch (_: Exception) { null }
                         streamProbeExecutor.execute {
                             nativeStreamProxy.registerSubtitle(sid, url, null, null, headers, cookie)
                         }
-                    } else if (
-                        lower.contains(".m3u8") ||
-                        lower.contains(".mp4") ||
-                        lower.contains(".webm") ||
-                        lower.contains(".mkv") ||
-                        lower.contains("mime=application/vnd.apple.mpegurl")
-                    ) {
+                    } else if (!isIgnoredStaticAssetPath(pathLower) && isPotentialNativeStreamUrl(lower, pathLower)) {
                         probeCandidateAsync(sid, url, headers, null)
                     }
                 }
@@ -691,6 +686,45 @@ class MainActivity : AppCompatActivity() {
         binding.canal2Container.passThroughTouches = false
     }
 
+    private fun isIgnoredStaticAssetPath(pathLower: String): Boolean {
+        return pathLower.endsWith(".js") ||
+            pathLower.endsWith(".mjs") ||
+            pathLower.endsWith(".css") ||
+            pathLower.endsWith(".png") ||
+            pathLower.endsWith(".jpg") ||
+            pathLower.endsWith(".jpeg") ||
+            pathLower.endsWith(".gif") ||
+            pathLower.endsWith(".webp") ||
+            pathLower.endsWith(".svg") ||
+            pathLower.endsWith(".ico") ||
+            pathLower.endsWith(".woff") ||
+            pathLower.endsWith(".woff2") ||
+            pathLower.endsWith(".ttf") ||
+            pathLower.endsWith(".eot") ||
+            pathLower.endsWith(".ts") ||
+            pathLower.endsWith(".m4s") ||
+            pathLower.endsWith(".aac") ||
+            pathLower.endsWith(".m4a") ||
+            pathLower.endsWith(".mp3") ||
+            pathLower.endsWith(".html") ||
+            pathLower.endsWith(".htm") ||
+            pathLower.endsWith("robots.txt") ||
+            pathLower.endsWith("ads.txt")
+    }
+
+    private fun isPotentialNativeStreamUrl(lower: String, pathLower: String): Boolean {
+        return lower.contains(".m3u8") ||
+            lower.contains(".mp4") ||
+            lower.contains(".webm") ||
+            lower.contains(".mkv") ||
+            lower.contains("mime=application/vnd.apple.mpegurl") ||
+            pathLower.endsWith(".txt") ||
+            lower.contains("/hls/") ||
+            lower.contains("playlist") ||
+            lower.contains("manifest") ||
+            pathLower.contains("master")
+    }
+
     private fun probeCandidateAsync(
         sid: String,
         url: String,
@@ -761,7 +795,11 @@ class MainActivity : AppCompatActivity() {
             if (!Canal2Automation.isAllowedCanal2Url(url)) return
             val safeChannel = if (channel == 3) 3 else 2
             runOnUiThread {
-                val sid = nativeStreamProxy.startSession(safeChannel, audioPref)
+                val sid = nativeStreamProxy.startSession(
+                    safeChannel,
+                    audioPref,
+                    binding.canal2WebView.settings.userAgentString
+                )
                 canal2StreamSessionId = sid
                 canal2Channel = safeChannel
                 canal2Active = true
@@ -799,7 +837,8 @@ class MainActivity : AppCompatActivity() {
                 canal2Channel = safeChannel
                 canal2Active = true
                 canal2ExtractorMode = false
-                canal2UiMode = ExtractorUiMode.FALLBACK_PLAYER
+                // Keep hidden until Turnstile/server-selection completes and actual player mounts
+                canal2UiMode = ExtractorUiMode.HIDDEN
                 canal2TargetUrl = url
                 canal2AudioPref = if (audioPref == "original") "original" else "pt"
                 canal2IntroPlaying = introPlaying
@@ -907,6 +946,10 @@ class MainActivity : AppCompatActivity() {
                     }
                 } catch (_: Exception) {
                 }
+            }
+            val ua = try { binding.canal2WebView.settings.userAgentString } catch (_: Exception) { null }
+            if (!ua.isNullOrBlank()) {
+                headers["User-Agent"] = ua
             }
             probeCandidateAsync(sid, url, headers, kindHint.ifBlank { null })
         }

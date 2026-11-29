@@ -166,6 +166,7 @@ export const SessaoFlixPage: React.FC = () => {
   const nativeRoomCanal2ActiveRef = useRef<boolean>(false);
   const nativeRoomTargetUrlRef = useRef<{ channel: 2 | 3; url: string } | null>(null);
   const nativeWaitIntroSessionRef = useRef<{ sessionId: string; waitIntro: boolean } | null>(null);
+  const roomChannelUrlsRef = useRef<{ key: string; urls: { 2?: string; 3?: string } } | null>(null);
   const lastIntroContentKeyRef = useRef<string | null>(null);
   const waitIntroStreamKeyRef = useRef<string | null>(null);
   const waitIntroFlagRef = useRef<boolean>(false);
@@ -649,6 +650,10 @@ export const SessaoFlixPage: React.FC = () => {
       })
       .then((res) => {
         if (cancelled) return;
+        if (res.channelUrls) {
+          const pKey = `${isTv ? 'tv' : 'movie'}-${selectedItem.id}-${isTv ? selectedSeason : 0}-${isTv ? selectedEpisode : 0}`;
+          roomChannelUrlsRef.current = { key: pKey, urls: res.channelUrls };
+        }
         const available = res.availableChannels || [];
         setAvailablePickerChannels(available);
         if (available.length > 0) {
@@ -918,7 +923,13 @@ export const SessaoFlixPage: React.FC = () => {
         episode: syncedMedia.episode,
       })
       .then((info) => {
-        if (!cancelled) setActiveRoomChannels(info.availableChannels);
+        if (!cancelled) {
+          if (info.channelUrls) {
+            const rKey = `${syncedMedia.mediaType}-${syncedMedia.tmdbId}-${syncedMedia.season || 0}-${syncedMedia.episode || 0}`;
+            roomChannelUrlsRef.current = { key: rKey, urls: info.channelUrls };
+          }
+          setActiveRoomChannels(info.availableChannels);
+        }
       })
       .catch(() => {
         if (!cancelled) setActiveRoomChannels([]);
@@ -1003,6 +1014,7 @@ export const SessaoFlixPage: React.FC = () => {
       }
 
       if (d.type === 'LOVEFLIX_PLAYER_IFRAME_BOOT' || d.type === 'LOVEFLIX_PLAYER_READY') {
+        setIframeLoading(false);
         if (!effectiveIsPlayingIntro) {
           notifyIframeIntroEnded();
         }
@@ -1296,73 +1308,91 @@ export const SessaoFlixPage: React.FC = () => {
     }
 
     const activeChannel = currentChannel as 2 | 3;
+    const roomUrlKey = `${syncedMedia.mediaType}-${syncedMedia.tmdbId}-${syncedMedia.season || 0}-${syncedMedia.episode || 0}`;
     const controller = new AbortController();
     let cancelled = false;
 
+    const launchRoomNativeChannel = (targetUrl: string) => {
+      if (cancelled || !targetUrl) {
+        if (!cancelled) setIframeLoading(false);
+        return;
+      }
+      nativeRoomCanal2ActiveRef.current = true;
+      nativeRoomTargetUrlRef.current = { channel: activeChannel, url: targetUrl };
+      const bounds = computeNormalizedElementBounds(videoStageRef.current, {
+        visible: !isParticipantsOpenRef.current,
+        showFloatingControls: isStageFullscreenRef.current,
+      });
+      const introNow = effectiveIsPlayingIntroRef.current;
+      if (typeof window.LoveFlixNative?.openNativeChannel === 'function') {
+        window.LoveFlixNative.openNativeChannel(
+          activeChannel,
+          targetUrl,
+          preferredAudio,
+          introNow,
+          JSON.stringify(bounds)
+        );
+      } else if (activeChannel === 2) {
+        window.LoveFlixNative?.openCanal2?.(
+          targetUrl,
+          preferredAudio,
+          introNow,
+          JSON.stringify(bounds)
+        );
+      }
+    };
+
     setIframeLoading(true);
 
-    resolveExternalChannelDirectStream({
-      mediaType: syncedMedia.mediaType,
-      id: syncedMedia.tmdbId,
-      imdbId: effectiveRoomImdb,
-      season: syncedMedia.season,
-      episode: syncedMedia.episode,
-      channel: activeChannel,
-      audioPref: preferredAudio,
-      signal: controller.signal,
-    })
-      .then((res) => {
-        if (cancelled) return;
-        if (!res.available) {
-          const avail = activeRoomChannelsRef.current;
-          const pool = avail && avail.length > 0 ? avail : ([1, 2, 3] as Array<1 | 2 | 3>);
-          const nextChannel = pool.find((c) => c !== activeChannel);
-          setActiveRoomChannels((prev) => (prev ? prev.filter((c) => c !== activeChannel) : prev));
-          if (nextChannel) {
-            void handleSwitchRoomChannelRef.current(nextChannel);
-          } else {
-            setActiveRoomChannels([]);
-          }
-          return;
-        }
+    const prefetchedUrl =
+      roomChannelUrlsRef.current?.key === roomUrlKey
+        ? roomChannelUrlsRef.current.urls[activeChannel]
+        : undefined;
 
-        if (res.resolvedChannel !== activeChannel) {
-          void handleSwitchRoomChannelRef.current(res.resolvedChannel);
-          return;
-        }
-
-        if (!res.url) {
-          setIframeLoading(false);
-          return;
-        }
-
-        nativeRoomCanal2ActiveRef.current = true;
-        nativeRoomTargetUrlRef.current = { channel: activeChannel, url: res.url };
-        const bounds = computeNormalizedElementBounds(videoStageRef.current, {
-          visible: !isParticipantsOpenRef.current,
-          showFloatingControls: isStageFullscreenRef.current,
-        });
-        const introNow = effectiveIsPlayingIntroRef.current;
-        if (typeof window.LoveFlixNative?.openNativeChannel === 'function') {
-          window.LoveFlixNative.openNativeChannel(
-            activeChannel,
-            res.url,
-            preferredAudio,
-            introNow,
-            JSON.stringify(bounds)
-          );
-        } else if (activeChannel === 2) {
-          window.LoveFlixNative?.openCanal2?.(
-            res.url,
-            preferredAudio,
-            introNow,
-            JSON.stringify(bounds)
-          );
-        }
+    if (prefetchedUrl) {
+      launchRoomNativeChannel(prefetchedUrl);
+    } else {
+      resolveExternalChannelDirectStream({
+        mediaType: syncedMedia.mediaType,
+        id: syncedMedia.tmdbId,
+        imdbId: effectiveRoomImdb,
+        season: syncedMedia.season,
+        episode: syncedMedia.episode,
+        channel: activeChannel,
+        audioPref: preferredAudio,
+        signal: controller.signal,
       })
-      .catch(() => {
-        if (!cancelled) setIframeLoading(false);
-      });
+        .then((res) => {
+          if (cancelled) return;
+          if (!res.available) {
+            const avail = activeRoomChannelsRef.current;
+            const pool = avail && avail.length > 0 ? avail : ([1, 2, 3] as Array<1 | 2 | 3>);
+            const nextChannel = pool.find((c) => c !== activeChannel);
+            setActiveRoomChannels((prev) => (prev ? prev.filter((c) => c !== activeChannel) : prev));
+            if (nextChannel) {
+              void handleSwitchRoomChannelRef.current(nextChannel);
+            } else {
+              setActiveRoomChannels([]);
+            }
+            return;
+          }
+
+          if (res.resolvedChannel !== activeChannel) {
+            void handleSwitchRoomChannelRef.current(res.resolvedChannel);
+            return;
+          }
+
+          if (!res.url) {
+            setIframeLoading(false);
+            return;
+          }
+
+          launchRoomNativeChannel(res.url);
+        })
+        .catch(() => {
+          if (!cancelled) setIframeLoading(false);
+        });
+    }
 
     return () => {
       cancelled = true;
@@ -1557,7 +1587,10 @@ export const SessaoFlixPage: React.FC = () => {
   // =========================================================================
   if (isConnected && roomId) {
     const canPreloadBehindIntro =
-      currentChannel === 1 || currentChannel === 2 || isUsingCustomNativePlayer;
+      currentChannel === 1 ||
+      currentChannel === 2 ||
+      currentChannel === 3 ||
+      isUsingCustomNativePlayer;
     const shouldMountIframe =
       (!useNativeRoomExtractor || isUsingCustomNativePlayer) &&
       Boolean(streamSrc && streamSrc.trim()) &&
@@ -1753,11 +1786,8 @@ export const SessaoFlixPage: React.FC = () => {
                     </div>
                   )}
                   {(resolvingRoomImdb || iframeLoading) && !effectiveIsPlayingIntro && (
-                    <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-[#080808]">
+                    <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/90">
                       <Loader2 className="h-8 w-8 animate-spin text-[#E50914]" />
-                      <p className="text-xs font-bold text-[#A1A1A1]">
-                        Conectando ao Canal {currentChannel}...
-                      </p>
                     </div>
                   )}
                 </>

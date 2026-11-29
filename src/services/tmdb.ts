@@ -693,6 +693,7 @@ export const tmdbService = {
   }): Promise<{
     availableChannels: Array<1 | 2 | 3>;
     recommendedChannel: 1 | 2 | 3 | null;
+    channelUrls?: { 2?: string; 3?: string };
   }> {
     const search = new URLSearchParams({
       type: params.mediaType === 'tv' ? 'tvshow' : 'movie',
@@ -712,6 +713,7 @@ export const tmdbService = {
       return cached.data as {
         availableChannels: Array<1 | 2 | 3>;
         recommendedChannel: 1 | 2 | 3 | null;
+        channelUrls?: { 2?: string; 3?: string };
       };
     }
 
@@ -720,6 +722,7 @@ export const tmdbService = {
       return existing as Promise<{
         availableChannels: Array<1 | 2 | 3>;
         recommendedChannel: 1 | 2 | 3 | null;
+        channelUrls?: { 2?: string; 3?: string };
       }>;
     }
 
@@ -731,6 +734,7 @@ export const tmdbService = {
           ok?: boolean;
           availableChannels?: Array<1 | 2 | 3>;
           recommendedChannel?: 1 | 2 | 3 | null;
+          channelUrls?: { 2?: string; 3?: string };
         };
         const availableChannels = Array.isArray(data.availableChannels)
           ? data.availableChannels
@@ -741,6 +745,7 @@ export const tmdbService = {
             data.recommendedChannel !== undefined
               ? data.recommendedChannel
               : availableChannels[0] ?? null,
+          channelUrls: data.channelUrls,
         };
         if (data.ok !== false) {
           clientCache.set(url, {

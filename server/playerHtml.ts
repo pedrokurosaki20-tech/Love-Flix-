@@ -639,8 +639,8 @@ export function renderDirectVideoHtml(
         });
       }
 
-      const MIN_START_BUFFER_SEC = 12;
-      const MIN_REBUFFER_SEC = 10;
+      const MIN_START_BUFFER_SEC = 2.5;
+      const MIN_REBUFFER_SEC = 4;
 
       let initialCushionDone = false;
       let gatePaused = false;
@@ -882,8 +882,8 @@ export function renderDirectVideoHtml(
           ahead >= targetSec ||
           streamEnded ||
           video.ended ||
-          (ahead >= 6 && waitedMs > 9500) ||
-          (ahead >= 3 && waitedMs > 16000);
+          (ahead >= 1.5 && waitedMs > 3000) ||
+          (ahead >= 0.8 && waitedMs > 6000);
 
         if (ready) {
           initialCushionDone = true;
@@ -1291,7 +1291,7 @@ export function renderDirectVideoHtml(
               trimRevealDone = true;
               video.style.opacity = '1';
             }
-          }, 1600);
+          }, 800);
         }
         syncSubtitleTrackMode();
         updateControlIcons();
