@@ -448,7 +448,12 @@ class MainActivity : AppCompatActivity() {
                 if (canal2Active && canal2ExtractorMode && !sid.isNullOrBlank() && !nativeStreamProxy.hasCapturedStream(sid)) {
                     val lower = url.lowercase(Locale.ROOT)
                     val pathLower = request.url?.path?.lowercase(Locale.ROOT) ?: ""
-                    val headers = request.requestHeaders ?: emptyMap()
+                    val rawHeaders = request.requestHeaders ?: emptyMap()
+                    val headers = if (rawHeaders.keys.none { it.equals("referer", true) } && !canal2TargetUrl.isNullOrBlank()) {
+                        rawHeaders.toMutableMap().apply { put("Referer", canal2TargetUrl!!) }
+                    } else {
+                        rawHeaders
+                    }
                     if (lower.contains(".vtt") || lower.contains(".srt")) {
                         val cookie = try { CookieManager.getInstance().getCookie(url) } catch (_: Exception) { null }
                         streamProbeExecutor.execute {
@@ -476,24 +481,41 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (request.isForMainFrame) {
                     val host = uri.host?.lowercase() ?: return true
-                    val isWrapperHost = host == "love-flix.vercel.app"
-                    val isSuperFlix = host.contains("superflixapi")
+                    val isSuperFlix = host.contains("superflix")
                     val isStreamBetter = host.contains("streambetter")
-                    val isCloudflare = host.contains("challenges.cloudflare.com")
-                    if (!isWrapperHost && !isSuperFlix && !isStreamBetter && !isCloudflare) {
+                    val isCloudflare = host.contains("cloudflare")
+                    val matchesTargetHost = try {
+                        val targetHost = canal2TargetUrl?.let { Uri.parse(it).host?.lowercase() }
+                        !targetHost.isNullOrBlank() && (host == targetHost || host.endsWith(".$targetHost"))
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!isSuperFlix && !isStreamBetter && !isCloudflare && !matchesTargetHost) {
                         return true
                     }
                 }
                 return false
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (canal2Active && view != null) {
+                    val fallbackJs = Canal2Automation.buildDocumentStartScript(canal2AudioPref, canal2IntroPlaying)
+                    view.evaluateJavascript(fallbackJs, null)
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                view?.evaluateJavascript(
-                    "window.__lfSetAudioPref && window.__lfSetAudioPref(${JSONObject.quote(canal2AudioPref)});" +
-                        "window.__lfSetIntroState && window.__lfSetIntroState(${if (canal2IntroPlaying) "true" else "false"});",
-                    null
-                )
+                if (canal2Active && view != null) {
+                    val fallbackJs = Canal2Automation.buildDocumentStartScript(canal2AudioPref, canal2IntroPlaying)
+                    view.evaluateJavascript(fallbackJs, null)
+                    view.evaluateJavascript(
+                        "window.__lfSetAudioPref && window.__lfSetAudioPref(${JSONObject.quote(canal2AudioPref)});" +
+                            "window.__lfSetIntroState && window.__lfSetIntroState(${if (canal2IntroPlaying) "true" else "false"});",
+                        null
+                    )
+                }
                 CookieManager.getInstance().flush()
             }
         }
@@ -639,19 +661,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.canal2Container.visibility = View.VISIBLE
-        val shouldShowVisually =
-            !canal2IntroPlaying &&
-                (canal2UiMode == ExtractorUiMode.CHALLENGE || canal2UiMode == ExtractorUiMode.FALLBACK_PLAYER)
-        if (shouldShowVisually) {
-            binding.canal2Container.alpha = 1f
-            binding.canal2Container.passThroughTouches = false
-            binding.canal2FloatingControls.visibility =
-                if (showFloatingControls && canal2UiMode == ExtractorUiMode.FALLBACK_PLAYER) View.VISIBLE else View.GONE
-        } else {
-            binding.canal2Container.alpha = 0.005f
-            binding.canal2Container.passThroughTouches = true
-            binding.canal2FloatingControls.visibility = View.GONE
-        }
+        // canal2Container is positioned behind binding.webView in rootContainer, so alpha = 1.0f
+        // gives Turnstile/players full native visibility while staying 100% invisible to the user.
+        binding.canal2Container.alpha = 1f
+        binding.canal2Container.passThroughTouches = true
+        binding.canal2FloatingControls.visibility = View.GONE
+        binding.webView.bringToFront()
     }
 
     private fun stopExtractorWebViewOnly() {
@@ -808,16 +823,11 @@ class MainActivity : AppCompatActivity() {
                 canal2TargetUrl = url
                 canal2AudioPref = if (audioPref == "original") "original" else "pt"
                 canal2IntroPlaying = introPlaying
+                canal2WrapperHtml = null
                 refreshCanal2DocumentStartScript(url)
                 applyCanal2Bounds(boundsJson)
-                canal2WrapperHtml = Canal2Automation.buildEmbedWrapperHtml(
-                    url,
-                    canal2AudioPref,
-                    canal2IntroPlaying
-                )
-                binding.canal2WebView.loadUrl(
-                    "${Canal2Automation.WRAPPER_PATH_PREFIX}?t=${System.currentTimeMillis()}"
-                )
+                // Load top-level directly (no cross-site iframe wrapper) so Turnstile & 1st-party cookies succeed
+                binding.canal2WebView.loadUrl(url)
             }
         }
 
@@ -829,29 +839,10 @@ class MainActivity : AppCompatActivity() {
             introPlaying: Boolean,
             boundsJson: String
         ) {
-            if (!Canal2Automation.isAllowedCanal2Url(url)) return
-            val safeChannel = if (channel == 3) 3 else 2
+            // Never expose a third-party UI or Turnstile challenge; cleanly notify unavailable to switch channel
             runOnUiThread {
-                nativeStreamProxy.clearSession()
-                canal2StreamSessionId = null
-                canal2Channel = safeChannel
-                canal2Active = true
-                canal2ExtractorMode = false
-                // Keep hidden until Turnstile/server-selection completes and actual player mounts
-                canal2UiMode = ExtractorUiMode.HIDDEN
-                canal2TargetUrl = url
-                canal2AudioPref = if (audioPref == "original") "original" else "pt"
-                canal2IntroPlaying = introPlaying
-                refreshCanal2DocumentStartScript(url)
-                applyCanal2Bounds(boundsJson)
-                canal2WrapperHtml = Canal2Automation.buildEmbedWrapperHtml(
-                    url,
-                    canal2AudioPref,
-                    canal2IntroPlaying
-                )
-                binding.canal2WebView.loadUrl(
-                    "${Canal2Automation.WRAPPER_PATH_PREFIX}?t=${System.currentTimeMillis()}"
-                )
+                closeCanal2Native()
+                dispatchEventToMainWebView("loveflix:canal2-unavailable")
             }
         }
 
@@ -935,6 +926,7 @@ class MainActivity : AppCompatActivity() {
             val effectiveRef = when {
                 pageUrl.startsWith("http") -> pageUrl
                 referrerUrl.startsWith("http") -> referrerUrl
+                !canal2TargetUrl.isNullOrBlank() -> canal2TargetUrl!!
                 else -> ""
             }
             if (effectiveRef.isNotBlank()) {
@@ -1029,47 +1021,34 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onVideoAlive() {
-            if (!canal2ExtractorMode) {
-                dispatchEventToMainWebView("loveflix:canal2-video-alive")
-            }
+            // Ignored while extraction runs behind webView so screen never goes black
         }
 
         @JavascriptInterface
         fun onChallengeVisible() {
-            runOnUiThread {
-                if (!canal2Active) return@runOnUiThread
-                canal2UiMode = ExtractorUiMode.CHALLENGE
-                applyCanal2Bounds(canal2LastBoundsJson)
-                dispatchEventToMainWebView("loveflix:canal2-challenge-visible")
-            }
+            // Never expose robot/Turnstile verification UI; solved & retried invisibly in background
         }
 
         @JavascriptInterface
         fun onChallengeCleared() {
-            runOnUiThread {
-                if (!canal2Active) return@runOnUiThread
-                if (canal2UiMode == ExtractorUiMode.CHALLENGE) {
-                    canal2UiMode = ExtractorUiMode.HIDDEN
-                    applyCanal2Bounds(canal2LastBoundsJson)
-                }
-                dispatchEventToMainWebView("loveflix:canal2-challenge-cleared")
-            }
+            // Keep container hidden behind webView
         }
 
         @JavascriptInterface
         fun onFallbackPlayerReady() {
+            // Never swap to a third-party player UI; switch cleanly to an available Love Flix channel
             runOnUiThread {
-                if (!canal2Active) return@runOnUiThread
-                canal2ExtractorMode = false
-                canal2UiMode = ExtractorUiMode.FALLBACK_PLAYER
-                applyCanal2Bounds(canal2LastBoundsJson)
-                dispatchEventToMainWebView("loveflix:canal2-video-alive")
+                closeCanal2Native()
+                dispatchEventToMainWebView("loveflix:canal2-unavailable")
             }
         }
 
         @JavascriptInterface
         fun onUnavailable() {
-            dispatchEventToMainWebView("loveflix:canal2-unavailable")
+            runOnUiThread {
+                closeCanal2Native()
+                dispatchEventToMainWebView("loveflix:canal2-unavailable")
+            }
         }
     }
 

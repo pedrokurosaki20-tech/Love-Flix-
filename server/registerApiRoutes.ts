@@ -426,6 +426,39 @@ export function registerApiRoutes(app: Express): void {
       }
 
       if (resolved.kind === 'redirect' && resolved.url) {
+        // Native Android APK requests mode=json above to extract external Canal 2/3 streams behind WebView.
+        // For Web browser iframes, never redirect to raw Turnstile/mural pages: serve clean HTML5 playback
+        // via Canal 1 when available, or clean unavailable status so robot checks never appear.
+        if (channel !== 1) {
+          const cleanHtmlEntry = await resolveStreamWithFallback({
+            type,
+            imdb,
+            tmdbId: tmdbId || undefined,
+            season,
+            episode,
+            channel: 1,
+            warmOnly: false,
+            allowFallback: false,
+            audioPref,
+          });
+          if (cleanHtmlEntry.available && cleanHtmlEntry.html) {
+            res
+              .status(200)
+              .setHeader('Content-Type', 'text/html; charset=utf-8')
+              .send(cleanHtmlEntry.html);
+            return;
+          }
+          res
+            .status(200)
+            .setHeader('Content-Type', 'text/html; charset=utf-8')
+            .send(
+              renderStatusHtml(
+                `Canal ${channel} indisponível neste navegador`,
+                'Tente outro canal no topo da tela ou assista pelo aplicativo oficial Love Flix.'
+              )
+            );
+          return;
+        }
         res.redirect(302, resolved.url);
         return;
       }

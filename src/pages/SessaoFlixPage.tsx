@@ -34,7 +34,7 @@ import type { TMDBMediaItem, TMDBMediaDetail, TMDBEpisode } from '../types/tmdb'
 import { LOVEFLIX_PRESET_AVATARS } from '../utils/avatars';
 import {
   computeNormalizedElementBounds,
-  isAndroidNativeExternalChannelAvailable,
+  isAndroidNativeChannelSupported,
   resolveExternalChannelDirectStream,
   type NativeCapturedStreamDetail,
 } from '../utils/nativeBridge';
@@ -224,10 +224,7 @@ export const SessaoFlixPage: React.FC = () => {
   }, [syncedMedia?.tmdbId, currentChannel, syncedMedia?.season, syncedMedia?.episode]);
 
   const toggleRoomStageFullscreen = useCallback(() => {
-    if (
-      isAndroidNativeExternalChannelAvailable() &&
-      (currentChannel === 2 || currentChannel === 3)
-    ) {
+    if (isAndroidNativeChannelSupported(currentChannel)) {
       const nextFs = !isStageFullscreenRef.current;
       try {
         window.LoveFlixNative?.setNativeFullscreen?.(nextFs);
@@ -1013,8 +1010,11 @@ export const SessaoFlixPage: React.FC = () => {
         return;
       }
 
-      if (d.type === 'LOVEFLIX_PLAYER_IFRAME_BOOT' || d.type === 'LOVEFLIX_PLAYER_READY') {
+      if (d.type === 'LOVEFLIX_PLAYER_READY') {
         setIframeLoading(false);
+      }
+
+      if (d.type === 'LOVEFLIX_PLAYER_IFRAME_BOOT' || d.type === 'LOVEFLIX_PLAYER_READY') {
         if (!effectiveIsPlayingIntro) {
           notifyIframeIntroEnded();
         }
@@ -1167,7 +1167,7 @@ export const SessaoFlixPage: React.FC = () => {
       roomId &&
       syncedMedia &&
       (currentChannel === 2 || currentChannel === 3) &&
-      isAndroidNativeExternalChannelAvailable() &&
+      isAndroidNativeChannelSupported(currentChannel) &&
       !activeIsCinemaExclusive &&
       !(activeRoomChannels !== null && activeRoomChannels.length === 0)
   );
@@ -1284,6 +1284,21 @@ export const SessaoFlixPage: React.FC = () => {
   useEffect(() => {
     setIframeLoading(true);
   }, [streamSrc]);
+
+  useEffect(() => {
+    if (!syncedMedia || !iframeLoading || resolvingRoomImdb) return;
+    const t = setTimeout(() => {
+      setIframeLoading(false);
+    }, 15000);
+    return () => clearTimeout(t);
+  }, [
+    syncedMedia?.tmdbId,
+    syncedMedia?.season,
+    syncedMedia?.episode,
+    currentChannel,
+    iframeLoading,
+    resolvingRoomImdb,
+  ]);
 
   // Native Android Extractor Bridge (Canal 2 & Canal 3) inside Sessão Flix
   useEffect(() => {
@@ -1475,9 +1490,9 @@ export const SessaoFlixPage: React.FC = () => {
       setNativeCapturedStream(detail);
       setIframeLoading(true);
     };
-    const onVideoAlive = () => setIframeLoading(false);
-    const onChallengeVisible = () => setIframeLoading(false);
-    const onChallengeCleared = () => setIframeLoading(true);
+    const onVideoAlive = () => {};
+    const onChallengeVisible = () => {};
+    const onChallengeCleared = () => {};
     const onNativeToggleFs = () => toggleRoomStageFullscreen();
     const onNativeClose = () => {
       if (isStageFullscreen) {
@@ -1515,30 +1530,6 @@ export const SessaoFlixPage: React.FC = () => {
     const onNativeNoVideoMessage = (ev: MessageEvent) => {
       const d = ev.data;
       if (!d || typeof d !== 'object' || d.type !== 'LOVEFLIX_NATIVE_NO_VIDEO') return;
-      const target = nativeRoomTargetUrlRef.current;
-      if (
-        target &&
-        target.channel === currentChannel &&
-        typeof window.LoveFlixNative?.openNativeFallbackPlayer === 'function'
-      ) {
-        nativeWaitIntroSessionRef.current = null;
-        setNativeCapturedStream(null);
-        setIframeLoading(true);
-        const bounds = computeNormalizedElementBounds(videoStageRef.current, {
-          visible: !isParticipantsOpenRef.current,
-          showFloatingControls: isStageFullscreenRef.current,
-        });
-        try {
-          window.LoveFlixNative.openNativeFallbackPlayer(
-            target.channel,
-            target.url,
-            preferredAudio,
-            effectiveIsPlayingIntroRef.current,
-            JSON.stringify(bounds)
-          );
-          return;
-        } catch {}
-      }
       onNativeUnavailable();
     };
 
@@ -1751,7 +1742,6 @@ export const SessaoFlixPage: React.FC = () => {
                         scrolling="no"
                         frameBorder="0"
                         referrerPolicy={currentChannel === 2 && !isUsingCustomNativePlayer ? 'no-referrer' : undefined}
-                        onLoad={() => setIframeLoading(false)}
                         allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
                         allowFullScreen
                         className={`h-full w-full border-0 bg-black ${

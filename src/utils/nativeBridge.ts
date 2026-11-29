@@ -67,6 +67,19 @@ export function isAndroidNativeExternalChannelAvailable(): boolean {
   );
 }
 
+export function isAndroidNativeChannelSupported(channel: 1 | 2 | 3): boolean {
+  if (typeof window === 'undefined' || channel === 1) return false;
+  const bridge = window.LoveFlixNative;
+  if (!bridge || typeof bridge.closeCanal2 !== 'function') return false;
+  if (channel === 3) {
+    return typeof bridge.openNativeChannel === 'function';
+  }
+  return (
+    typeof bridge.openNativeChannel === 'function' ||
+    typeof bridge.openCanal2 === 'function'
+  );
+}
+
 export function isAndroidNativeCanal2Available(): boolean {
   return isAndroidNativeExternalChannelAvailable();
 }

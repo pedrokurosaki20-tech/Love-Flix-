@@ -11,8 +11,8 @@ android {
         applicationId = "com.loveflix.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.1.0"
+        versionCode = 12
+        versionName = "1.2.0"
 
         buildConfigField("String", "APP_URL", "\"https://love-flix.vercel.app\"")
     }

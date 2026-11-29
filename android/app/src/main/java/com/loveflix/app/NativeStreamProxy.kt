@@ -211,13 +211,15 @@ class NativeStreamProxy {
                 )
             }
 
+            val isExplicitHlsUrl = candidateUrl.lowercase(Locale.ROOT).contains(".m3u8")
             if (
-                contentType.startsWith("image/") ||
-                contentType.startsWith("font/") ||
-                contentType.startsWith("audio/") ||
-                contentType.contains("text/css") ||
-                contentType.contains("javascript") ||
-                contentType.contains("text/html")
+                !isExplicitHlsUrl &&
+                (contentType.startsWith("image/") ||
+                    contentType.startsWith("font/") ||
+                    contentType.startsWith("audio/") ||
+                    contentType.contains("text/css") ||
+                    contentType.contains("javascript") ||
+                    contentType.contains("text/html"))
             ) {
                 return null
             }
@@ -355,9 +357,8 @@ class NativeStreamProxy {
 
     fun handleProxyRequest(request: WebResourceRequest?): WebResourceResponse? {
         val uri = request?.url ?: return null
-        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
         val path = uri.path ?: return null
-        if (host != "love-flix.vercel.app" || !path.startsWith("/__native_stream/")) {
+        if (!path.startsWith("/__native_stream/")) {
             return null
         }
 
@@ -691,7 +692,7 @@ class NativeStreamProxy {
 
     private fun buildLocalHlsProxyUrl(sid: String, kind: String, targetUrl: String): String {
         val encoded = URLEncoder.encode(targetUrl, "UTF-8")
-        return "https://love-flix.vercel.app/__native_stream/hls?sid=${Uri.encode(sid)}&kind=$kind&u=$encoded"
+        return "/__native_stream/hls?sid=${Uri.encode(sid)}&kind=$kind&u=$encoded"
     }
 
     private data class PlaylistAnalysis(
@@ -933,35 +934,51 @@ class NativeStreamProxy {
         rangeHeader: String?,
         timeoutMs: Int
     ): HttpURLConnection {
-        val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
-            requestMethod = "GET"
-            setRequestProperty("Accept", "*/*")
-            val ua = headers.entries.firstOrNull { it.key.equals("user-agent", true) }?.value
-                ?: DEFAULT_USER_AGENT
-            setRequestProperty("User-Agent", ua)
-            headers.entries.firstOrNull { it.key.equals("referer", true) }?.value?.let {
-                setRequestProperty("Referer", it)
+        var currentUrl = targetUrl
+        for (hop in 0..4) {
+            if (!isSafeExternalHttpUrl(currentUrl)) {
+                throw SecurityException("Blocked unsafe redirect target")
             }
-            headers.entries.firstOrNull { it.key.equals("origin", true) }?.value?.let {
-                setRequestProperty("Origin", it)
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                requestMethod = "GET"
+                setRequestProperty("Accept", "*/*")
+                val ua = headers.entries.firstOrNull { it.key.equals("user-agent", true) }?.value
+                    ?: DEFAULT_USER_AGENT
+                setRequestProperty("User-Agent", ua)
+                headers.entries.firstOrNull { it.key.equals("referer", true) }?.value?.let {
+                    setRequestProperty("Referer", it)
+                }
+                headers.entries.firstOrNull { it.key.equals("origin", true) }?.value?.let {
+                    setRequestProperty("Origin", it)
+                }
+                headers.entries.firstOrNull { it.key.equals("accept-language", true) }?.value?.let {
+                    setRequestProperty("Accept-Language", it)
+                }
+                headers.entries.firstOrNull { it.key.equals("authorization", true) }?.value?.let {
+                    setRequestProperty("Authorization", it)
+                }
+                if (cookieHeader.isNotBlank()) {
+                    setRequestProperty("Cookie", cookieHeader)
+                }
+                if (!rangeHeader.isNullOrBlank()) {
+                    setRequestProperty("Range", rangeHeader)
+                }
             }
-            headers.entries.firstOrNull { it.key.equals("accept-language", true) }?.value?.let {
-                setRequestProperty("Accept-Language", it)
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (!loc.isNullOrBlank() && hop < 4) {
+                    currentUrl = resolveUrl(currentUrl, loc)
+                    continue
+                }
             }
-            headers.entries.firstOrNull { it.key.equals("authorization", true) }?.value?.let {
-                setRequestProperty("Authorization", it)
-            }
-            if (cookieHeader.isNotBlank()) {
-                setRequestProperty("Cookie", cookieHeader)
-            }
-            if (!rangeHeader.isNullOrBlank()) {
-                setRequestProperty("Range", rangeHeader)
-            }
+            return conn
         }
-        return conn
+        throw IllegalStateException("Too many redirects")
     }
 
     private fun fetchTextWithSession(targetUrl: String, session: SessionState, timeoutMs: Int): String? {

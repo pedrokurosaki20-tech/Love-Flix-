@@ -81,6 +81,11 @@ export function renderStatusHtml(title: string, message: string): string {
     </div>
   </div>
   <script>
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'LOVEFLIX_PLAYER_READY', duration: 0 }, '*');
+      }
+    } catch (e) {}
     function tryFallbackChannel() {
       try {
         window.parent.postMessage({ type: 'LOVEFLIX_CHANNEL_FALLBACK' }, '*');
@@ -798,9 +803,14 @@ export function renderDirectVideoHtml(
         }
       };
 
-      postToParent({ type: 'LOVEFLIX_PLAYER_IFRAME_BOOT' });
+      const isEmbeddedInParent = Boolean(window.parent && window.parent !== window);
+      let readyPosted = !isEmbeddedInParent;
+      if (isEmbeddedInParent) {
+        spinner.classList.add('hidden');
+      }
 
       const showSpinner = () => {
+        if (!readyPosted) return;
         spinner.classList.remove('hidden');
       };
 
@@ -812,6 +822,15 @@ export function renderDirectVideoHtml(
         if (!gatePaused) {
           spinner.classList.add('hidden');
         }
+      };
+
+      const notifyParentReadyOnce = () => {
+        if (readyPosted) return;
+        readyPosted = true;
+        postToParent({
+          type: 'LOVEFLIX_PLAYER_READY',
+          duration: toLogicalDuration(video.duration),
+        });
       };
 
       const getBufferedAhead = () => {
@@ -888,6 +907,7 @@ export function renderDirectVideoHtml(
         if (ready) {
           initialCushionDone = true;
           gatePaused = false;
+          notifyParentReadyOnce();
           hideSpinner();
           resumingFromGate = true;
           safePlay();
@@ -1283,31 +1303,43 @@ export function renderDirectVideoHtml(
 
       updateControlIcons();
 
+      const revealTrimVideo = () => {
+        if (!trimRevealDone) {
+          trimRevealDone = true;
+          video.style.opacity = '1';
+        }
+      };
+
       video.addEventListener('loadedmetadata', () => {
         enforceTrimFloor();
         if (!trimRevealDone) {
-          setTimeout(() => {
-            if (!trimRevealDone) {
-              trimRevealDone = true;
-              video.style.opacity = '1';
-            }
-          }, 800);
+          setTimeout(revealTrimVideo, 450);
         }
         syncSubtitleTrackMode();
         updateControlIcons();
         updateTimelineUI();
-        postToParent({
-          type: 'LOVEFLIX_PLAYER_READY',
-          duration: toLogicalDuration(video.duration),
-        });
         if (pendingRemoteState) {
           const queued = pendingRemoteState;
           pendingRemoteState = null;
           applyRemoteCommandNow(queued);
         }
+        if (holdingForIntro || userPaused || getBufferedAhead() >= 1.2 || streamEnded) {
+          notifyParentReadyOnce();
+        } else {
+          setTimeout(notifyParentReadyOnce, 3500);
+        }
       });
 
-      video.addEventListener('canplay', enforceTrimFloor);
+      video.addEventListener('canplay', () => {
+        enforceTrimFloor();
+        if (getBufferedAhead() >= 0.8 || userPaused || holdingForIntro) {
+          notifyParentReadyOnce();
+        }
+      });
+      video.addEventListener('loadeddata', () => {
+        enforceTrimFloor();
+        revealTrimVideo();
+      });
       video.addEventListener('seeking', enforceTrimFloor);
 
       video.addEventListener('pause', () => {
@@ -1412,7 +1444,13 @@ export function renderDirectVideoHtml(
           cancelNativeNoVideoWatchdog();
           return;
         }
-        if (!holdingForIntro && !gatePaused && !video.paused && (video.currentTime || 0) >= 0.1) {
+        if (
+          !holdingForIntro &&
+          !gatePaused &&
+          !video.paused &&
+          video.readyState >= 2 &&
+          (video.currentTime || 0) >= 1.5
+        ) {
           if (!nativeNoVideoTimer) {
             nativeNoVideoTimer = setTimeout(() => {
               nativeNoVideoTimer = null;
@@ -1421,11 +1459,12 @@ export function renderDirectVideoHtml(
                 !holdingForIntro &&
                 !gatePaused &&
                 !video.paused &&
+                video.readyState >= 2 &&
                 ((video.videoWidth || 0) === 0 || (video.videoHeight || 0) === 0)
               ) {
                 triggerNativeNoVideoFallback();
               }
-            }, 3000);
+            }, 7000);
           }
         } else {
           cancelNativeNoVideoWatchdog();
@@ -1459,6 +1498,8 @@ export function renderDirectVideoHtml(
 
       video.addEventListener('playing', () => {
         tapPlay.classList.remove('visible');
+        revealTrimVideo();
+        notifyParentReadyOnce();
         updateControlIcons();
         if (!gatePaused) {
           hideSpinner();

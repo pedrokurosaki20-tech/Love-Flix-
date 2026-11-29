@@ -5,14 +5,7 @@
     android:layout_height="match_parent"
     android:background="@color/loveflix_bg">
 
-    <WebView
-        android:id="@+id/webView"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:background="@color/loveflix_bg"
-        android:overScrollMode="never" />
-
-    <!-- Dedicated Native Canal 2 Player WebView (positioned dynamically over #SuperCDNContainerVideo) -->
+    <!-- Dedicated Native Canal 2 & 3 Extractor WebView (runs behind webView at alpha=1.0 so Turnstile & players stay 100% hidden) -->
     <com.loveflix.app.Canal2ContainerLayout
         android:id="@+id/canal2Container"
         android:layout_width="match_parent"
@@ -71,6 +64,13 @@
                 android:textStyle="bold" />
         </FrameLayout>
     </com.loveflix.app.Canal2ContainerLayout>
+
+    <WebView
+        android:id="@+id/webView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/loveflix_bg"
+        android:overScrollMode="never" />
 
     <!-- Native Launch Animation Overlay shown on app startup -->
     <FrameLayout

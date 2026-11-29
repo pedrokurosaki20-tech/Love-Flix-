@@ -22,7 +22,7 @@ import { isCinemaOnlyMovie, tmdbService } from '../services/tmdb';
 import type { ExternalPlaybackAction } from '../types/externalRoom';
 import {
   computeNormalizedElementBounds,
-  isAndroidNativeExternalChannelAvailable,
+  isAndroidNativeChannelSupported,
   resolveExternalChannelDirectStream,
   type NativeCapturedStreamDetail,
 } from '../utils/nativeBridge';
@@ -207,8 +207,8 @@ export const StreamingPlayerModal: React.FC = () => {
 
   const handleToggleFullscreen = useCallback(() => {
     if (
-      isAndroidNativeExternalChannelAvailable() &&
-      (activePlayer?.channel === 2 || activePlayer?.channel === 3)
+      activePlayer &&
+      isAndroidNativeChannelSupported(activePlayer.channel)
     ) {
       const nextFs = !isNativeFullscreenRef.current;
       try {
@@ -511,8 +511,11 @@ export const StreamingPlayerModal: React.FC = () => {
         return;
       }
 
-      if (d.type === 'LOVEFLIX_PLAYER_IFRAME_BOOT' || d.type === 'LOVEFLIX_PLAYER_READY') {
+      if (d.type === 'LOVEFLIX_PLAYER_READY') {
         setIframeLoading(false);
+      }
+
+      if (d.type === 'LOVEFLIX_PLAYER_IFRAME_BOOT' || d.type === 'LOVEFLIX_PLAYER_READY') {
         if (!effectiveIsPlayingIntro) {
           notifyIframeIntroEnded();
         }
@@ -651,7 +654,7 @@ export const StreamingPlayerModal: React.FC = () => {
     syncMediaToExternalRoom,
   ]);
 
-  // Track iframe loading spinner whenever channel or episode changes
+  // Track iframe loading spinner whenever channel or episode changes (cleared by LOVEFLIX_PLAYER_READY or safety timeout)
   useEffect(() => {
     if (activePlayer && !resolvingActiveImdb) {
       setIframeLoading(true);
@@ -664,6 +667,21 @@ export const StreamingPlayerModal: React.FC = () => {
     activePlayer?.channel,
     activePlayer?.season,
     activePlayer?.episode,
+    resolvingActiveImdb,
+  ]);
+
+  useEffect(() => {
+    if (!activePlayer || !iframeLoading || resolvingActiveImdb) return;
+    const t = setTimeout(() => {
+      setIframeLoading(false);
+    }, 15000);
+    return () => clearTimeout(t);
+  }, [
+    activePlayer?.id,
+    activePlayer?.channel,
+    activePlayer?.season,
+    activePlayer?.episode,
+    iframeLoading,
     resolvingActiveImdb,
   ]);
 
@@ -787,10 +805,7 @@ export const StreamingPlayerModal: React.FC = () => {
       });
     });
 
-    if (
-      isAndroidNativeExternalChannelAvailable() &&
-      (effectiveChannel === 2 || effectiveChannel === 3)
-    ) {
+    if (isAndroidNativeChannelSupported(effectiveChannel)) {
       try {
         window.LoveFlixNative?.setNativeFullscreen?.(true);
       } catch {}
@@ -827,7 +842,7 @@ export const StreamingPlayerModal: React.FC = () => {
   const useNativeExtractor = Boolean(
     activePlayer &&
       (activePlayer.channel === 2 || activePlayer.channel === 3) &&
-      isAndroidNativeExternalChannelAvailable() &&
+      isAndroidNativeChannelSupported(activePlayer.channel) &&
       !activeIsCinemaExclusive &&
       !(activeAvailableChannels !== null && activeAvailableChannels.length === 0)
   );
@@ -1037,9 +1052,9 @@ export const StreamingPlayerModal: React.FC = () => {
       setNativeCapturedStream(detail);
       setIframeLoading(true);
     };
-    const onVideoAlive = () => setIframeLoading(false);
-    const onChallengeVisible = () => setIframeLoading(false);
-    const onChallengeCleared = () => setIframeLoading(true);
+    const onVideoAlive = () => {};
+    const onChallengeVisible = () => {};
+    const onChallengeCleared = () => {};
     const onNativeClose = () => handleClosePlayer();
     const onNativeToggleFs = () => handleToggleFullscreen();
     const onNativeUnavailable = () => {
@@ -1065,30 +1080,7 @@ export const StreamingPlayerModal: React.FC = () => {
     const onNativeNoVideoMessage = (ev: MessageEvent) => {
       const d = ev.data;
       if (!d || typeof d !== 'object' || d.type !== 'LOVEFLIX_NATIVE_NO_VIDEO') return;
-      const target = nativeTargetUrlRef.current;
-      if (
-        target &&
-        target.channel === activePlayer.channel &&
-        typeof window.LoveFlixNative?.openNativeFallbackPlayer === 'function'
-      ) {
-        nativeWaitIntroSessionRef.current = null;
-        setNativeCapturedStream(null);
-        setIframeLoading(true);
-        const bounds = computeNormalizedElementBounds(videoStageRef.current, {
-          visible: true,
-          showFloatingControls: shouldShowNativeFloatingControls(),
-        });
-        try {
-          window.LoveFlixNative.openNativeFallbackPlayer(
-            target.channel,
-            target.url,
-            preferredAudio,
-            effectiveIsPlayingIntroRef.current,
-            JSON.stringify(bounds)
-          );
-          return;
-        } catch {}
-      }
+      // Never switch into a third-party UI or black screen; switch cleanly to an available Love Flix channel
       onNativeUnavailable();
     };
 
@@ -1425,7 +1417,6 @@ export const StreamingPlayerModal: React.FC = () => {
                 scrolling="no"
                 frameBorder="0"
                 referrerPolicy={activePlayer.channel === 2 && !isUsingCustomNativePlayer ? 'no-referrer' : undefined}
-                onLoad={() => setIframeLoading(false)}
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
                 allowFullScreen
                 className={`w-full h-full border-0 bg-black ${
