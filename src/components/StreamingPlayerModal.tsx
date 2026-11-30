@@ -105,6 +105,7 @@ export const StreamingPlayerModal: React.FC = () => {
   const nativeWaitIntroSessionRef = useRef<{ sessionId: string; waitIntro: boolean } | null>(null);
   const modalChannelUrlsRef = useRef<{ 2?: string; 3?: string }>({});
   const activeChannelUrlsRef = useRef<{ key: string; urls: { 2?: string; 3?: string } } | null>(null);
+  const nativeCacheRetriedRef = useRef(false);
   const isNativeFullscreenRef = useRef(false);
   isNativeFullscreenRef.current = isNativeFullscreen;
 
@@ -364,6 +365,27 @@ export const StreamingPlayerModal: React.FC = () => {
         if (cancelled) return;
         modalChannelUrlsRef.current = info.channelUrls || {};
         setModalAvailableChannels(info.availableChannels);
+        if (info.channelUrls) {
+          const prewarmCh: 2 | 3 | null =
+            info.availableChannels.includes(2) &&
+            info.channelUrls[2] &&
+            isAndroidNativeChannelSupported(2)
+              ? 2
+              : info.availableChannels.includes(3) &&
+                info.channelUrls[3] &&
+                isAndroidNativeChannelSupported(3)
+              ? 3
+              : null;
+          if (prewarmCh && info.channelUrls[prewarmCh]) {
+            try {
+              window.LoveFlixNative?.prewarmNativeChannel?.(
+                prewarmCh,
+                info.channelUrls[prewarmCh]!,
+                preferredAudio
+              );
+            } catch {}
+          }
+        }
       })
       .catch(() => {
         if (!cancelled) setModalAvailableChannels([]);
@@ -375,7 +397,15 @@ export const StreamingPlayerModal: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [watchRequest, imdbChecked, prefetchedImdb]);
+  }, [watchRequest, imdbChecked, prefetchedImdb, preferredAudio]);
+
+  useEffect(() => {
+    if (!watchRequest && !activePlayer) {
+      try {
+        window.LoveFlixNative?.cancelPrewarm?.();
+      } catch {}
+    }
+  }, [watchRequest, activePlayer]);
 
   // 3. If user clicked a channel before IMDb finished resolving, complete IMDb lookup in background
   useEffect(() => {
@@ -470,27 +500,7 @@ export const StreamingPlayerModal: React.FC = () => {
     resolvingActiveImdb,
   ]);
 
-  // Auto-switch away if current channel turns out to be unavailable (never fall back from Canal 2/3 into Canal 1)
-  useEffect(() => {
-    if (!activePlayer || activeAvailableChannels === null || activeAvailableChannels.length === 0) {
-      return;
-    }
-    if (!activeAvailableChannels.includes(activePlayer.channel)) {
-      if (activePlayer.channel === 1) {
-        switchPlayerChannel(activeAvailableChannels[0]);
-      } else {
-        const nextExternal = activeAvailableChannels.find((c) => c === 2 || c === 3);
-        if (nextExternal) {
-          switchPlayerChannel(nextExternal);
-        } else {
-          setNativeChannelFailed(true);
-          setIframeLoading(false);
-        }
-      }
-    }
-  }, [activePlayer, activeAvailableChannels, switchPlayerChannel]);
-
-  // 5. Stage 3 + External Room Sync: Listen for iframe events (fallback + play/pause/seek)
+  // 5. Stage 3 + External Room Sync: Listen for iframe events (fallback error UI + play/pause/seek)
   useEffect(() => {
     if (!activePlayer) return;
 
@@ -499,23 +509,9 @@ export const StreamingPlayerModal: React.FC = () => {
       if (!d || typeof d !== 'object') return;
 
       if (d.type === 'LOVEFLIX_CHANNEL_FALLBACK') {
-        const pool =
-          activeAvailableChannels && activeAvailableChannels.length > 0
-            ? activeAvailableChannels
-            : ([] as Array<1 | 2 | 3>);
-        const currentCh = activePlayer.channel;
-        const nextChannel = pool.find((c) =>
-          c !== currentCh && (currentCh === 1 || c !== 1)
-        );
-        setActiveAvailableChannels((prev) =>
-          prev ? prev.filter((c) => c !== currentCh) : prev
-        );
-        if (nextChannel) {
-          switchPlayerChannel(nextChannel);
-        } else if (currentCh !== 1) {
-          setNativeChannelFailed(true);
-          setIframeLoading(false);
-        }
+        // Strictly stay on the user-selected channel; never jump automatically between Canal 1, 2, or 3
+        setNativeChannelFailed(true);
+        setIframeLoading(false);
         return;
       }
 
@@ -588,13 +584,11 @@ export const StreamingPlayerModal: React.FC = () => {
     return () => window.removeEventListener('message', onMessage);
   }, [
     activePlayer,
-    activeAvailableChannels,
     effectiveIsPlayingIntro,
     getLiveRoomPositionSec,
     handleToggleFullscreen,
     isRoomConnected,
     notifyIframeIntroEnded,
-    switchPlayerChannel,
     syncPlaybackToExternalRoom,
     syncedMedia,
     syncedPlayback,
@@ -776,12 +770,7 @@ export const StreamingPlayerModal: React.FC = () => {
       prefetchedImdb ||
       null;
 
-    const effectiveChannel =
-      modalAvailableChannels &&
-      modalAvailableChannels.length > 0 &&
-      !modalAvailableChannels.includes(channel)
-        ? modalAvailableChannels[0]
-        : channel;
+    const effectiveChannel = channel;
 
     // When Love Flix is opened inside the external platform's room as a content picker,
     // dispatch the selected movie/episode/channel directly to the room and close the modal cleanly.
@@ -870,16 +859,11 @@ export const StreamingPlayerModal: React.FC = () => {
     activePlayer &&
       (activePlayer.channel === 2 || activePlayer.channel === 3) &&
       isAndroidNativeChannelSupported(activePlayer.channel) &&
-      !activeIsCinemaExclusive &&
-      !(activeAvailableChannels !== null && activeAvailableChannels.length === 0)
+      !activeIsCinemaExclusive
   );
 
   const effectiveIsPlayingIntroRef = useRef(effectiveIsPlayingIntro);
   effectiveIsPlayingIntroRef.current = effectiveIsPlayingIntro;
-  const activeAvailableChannelsRef = useRef(activeAvailableChannels);
-  activeAvailableChannelsRef.current = activeAvailableChannels;
-  const switchPlayerChannelRef = useRef(switchPlayerChannel);
-  switchPlayerChannelRef.current = switchPlayerChannel;
 
   const shouldShowNativeFloatingControls = useCallback(() => {
     if (typeof window === 'undefined') return false;
@@ -897,6 +881,9 @@ export const StreamingPlayerModal: React.FC = () => {
     setNativeChannelFailed(false);
     nativeTargetUrlRef.current = null;
     nativeWaitIntroSessionRef.current = null;
+    if (nativeRetryNonce === 0) {
+      nativeCacheRetriedRef.current = false;
+    }
 
     if (!useNativeExtractor || !activePlayer || resolvingActiveImdb) {
       if (nativeCanal2ActiveKeyRef.current) {
@@ -916,16 +903,9 @@ export const StreamingPlayerModal: React.FC = () => {
 
     const failExternalChannel = () => {
       if (cancelled) return;
-      const avail = activeAvailableChannelsRef.current;
-      const pool = avail && avail.length > 0 ? avail : ([] as Array<1 | 2 | 3>);
-      const nextExternal = pool.find((c) => c !== activeChannel && c !== 1);
-      setActiveAvailableChannels((prev) => (prev ? prev.filter((c) => c !== activeChannel) : prev));
-      if (nextExternal) {
-        switchPlayerChannelRef.current(nextExternal);
-      } else {
-        setNativeChannelFailed(true);
-        setIframeLoading(false);
-      }
+      // Never auto-switch from Canal 2 to Canal 3 or Canal 1
+      setNativeChannelFailed(true);
+      setIframeLoading(false);
     };
 
     const launchNativeChannel = (targetUrl: string) => {
@@ -1082,39 +1062,46 @@ export const StreamingPlayerModal: React.FC = () => {
     const onChallengeCleared = () => {};
     const onNativeClose = () => handleClosePlayer();
     const onNativeToggleFs = () => handleToggleFullscreen();
-    const onNativeUnavailable = () => {
+    const handleNativeFailure = (allowFreshRetryFromPlaybackError: boolean) => {
+      const targetInfo = nativeTargetUrlRef.current;
       try {
         window.LoveFlixNative?.closeCanal2?.();
       } catch {}
       nativeCanal2ActiveKeyRef.current = null;
       setNativeCapturedStream(null);
-      const currentCh = activePlayer.channel;
-      const pool =
-        activeAvailableChannels && activeAvailableChannels.length > 0
-          ? activeAvailableChannels
-          : ([] as Array<1 | 2 | 3>);
-      const nextChannel = pool.find((c) => c !== currentCh && (currentCh === 1 || c !== 1));
-      setActiveAvailableChannels((prev) => (prev ? prev.filter((c) => c !== currentCh) : prev));
-      if (nextChannel) {
-        switchPlayerChannel(nextChannel);
-      } else {
-        setNativeChannelFailed(true);
-        setIframeLoading(false);
-      }
-    };
 
-    // Watchdog: if native extraction still hasn't produced a stream after 40s, handle cleanly (never black screen)
+      if (allowFreshRetryFromPlaybackError && !nativeCacheRetriedRef.current) {
+        nativeCacheRetriedRef.current = true;
+        if (targetInfo?.url) {
+          try {
+            window.LoveFlixNative?.invalidateNativeChannelCache?.(
+              targetInfo.channel,
+              targetInfo.url
+            );
+          } catch {}
+        }
+        setIframeLoading(true);
+        setNativeRetryNonce((n) => n + 1);
+        return;
+      }
+
+      // Strictly stay on the user-selected channel; never jump to another channel
+      setNativeChannelFailed(true);
+      setIframeLoading(false);
+    };
+    const onNativeUnavailable = () => handleNativeFailure(false);
+
+    // Watchdog: if native extraction still hasn't produced a stream after 22s, fail cleanly on the chosen channel
     const extractionWatchdog = !nativeCapturedStream
       ? setTimeout(() => {
-          onNativeUnavailable();
-        }, 40000)
+          handleNativeFailure(false);
+        }, 22000)
       : null;
 
     const onNativeNoVideoMessage = (ev: MessageEvent) => {
       const d = ev.data;
       if (!d || typeof d !== 'object' || d.type !== 'LOVEFLIX_NATIVE_NO_VIDEO') return;
-      // Never switch into a third-party UI or black screen; retry/switch cleanly
-      onNativeUnavailable();
+      handleNativeFailure(true);
     };
 
     window.addEventListener('message', onNativeNoVideoMessage);
@@ -1140,13 +1127,9 @@ export const StreamingPlayerModal: React.FC = () => {
   }, [
     useNativeExtractor,
     activePlayer,
-    activeAvailableChannels,
     nativeCapturedStream,
-    preferredAudio,
     handleClosePlayer,
     handleToggleFullscreen,
-    shouldShowNativeFloatingControls,
-    switchPlayerChannel,
   ]);
 
   useEffect(() => {
@@ -1208,6 +1191,7 @@ export const StreamingPlayerModal: React.FC = () => {
           audioPref: preferredAudio,
           subPref: preferredSubtitles,
           qualityPref: preferredQuality,
+          nofallback: '1',
         });
         if (superCdnType === 'tvshow') {
           streamParams.set('season', String(activePlayer.season || 1));
@@ -1238,7 +1222,9 @@ export const StreamingPlayerModal: React.FC = () => {
         : null;
 
     const noPlayerChannelsAvailable =
-      activeAvailableChannels !== null && activeAvailableChannels.length === 0;
+      activePlayer.channel === 1 &&
+      activeAvailableChannels !== null &&
+      activeAvailableChannels.length === 0;
 
     return (
       <div

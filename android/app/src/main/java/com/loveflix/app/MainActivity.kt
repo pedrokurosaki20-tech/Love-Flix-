@@ -72,6 +72,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var canal2Active = false
     @Volatile
+    private var canal2PrewarmOnly = false
+    @Volatile
     private var canal2IntroPlaying = false
     private var canal2NativeFullscreen = false
     @Volatile
@@ -457,6 +459,11 @@ class MainActivity : AppCompatActivity() {
                         ?.value
                         ?.lowercase(Locale.ROOT)
                         ?: ""
+                    val acceptHeader = rawHeaders.entries
+                        .firstOrNull { it.key.equals("accept", true) }
+                        ?.value
+                        ?.lowercase(Locale.ROOT)
+                        ?: ""
                     if (
                         !request.isForMainFrame &&
                         hostLower.isNotBlank() &&
@@ -469,10 +476,14 @@ class MainActivity : AppCompatActivity() {
                             secFetchDest == "iframe" ||
                                 pathLower.endsWith(".html") ||
                                 pathLower.endsWith(".htm") ||
-                                pathLower.contains("/embed/") ||
-                                pathLower.contains("/player/") ||
+                                pathLower.contains("/embed") ||
+                                pathLower.contains("/player") ||
+                                pathLower.contains("/watch/") ||
+                                pathLower.contains("/iframe/") ||
                                 pathLower.contains("/e/") ||
-                                pathLower.contains("/v/")
+                                pathLower.contains("/v/") ||
+                                pathLower.contains("/f/") ||
+                                pathLower.contains("/d/")
                         )
                     ) {
                         canal2LastEmbedUrl = url
@@ -483,13 +494,17 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         rawHeaders
                     }
+                    val acceptHint = if (acceptHeader.contains("mpegurl")) "hls" else null
                     if (lower.contains(".vtt") || lower.contains(".srt")) {
                         val cookie = try { CookieManager.getInstance().getCookie(url) } catch (_: Exception) { null }
                         streamProbeExecutor.execute {
                             nativeStreamProxy.registerSubtitle(sid, url, null, null, headers, cookie)
                         }
-                    } else if (isPotentialNativeStreamUrl(lower, pathLower) && (!isIgnoredStaticAssetPath(pathLower) || hasDisguisedStreamKeyword(lower))) {
-                        probeCandidateAsync(sid, url, headers, null, embedFallbackRef)
+                    } else if (
+                        (isPotentialNativeStreamUrl(lower, pathLower) || acceptHeader.contains("mpegurl") || acceptHeader.contains("video/")) &&
+                        (!isIgnoredStaticAssetPath(pathLower) || hasDisguisedStreamKeyword(lower) || acceptHeader.contains("mpegurl"))
+                    ) {
+                        probeCandidateAsync(sid, url, headers, acceptHint, embedFallbackRef)
                     }
                 }
                 return super.shouldInterceptRequest(view, request)
@@ -513,13 +528,23 @@ class MainActivity : AppCompatActivity() {
                     val isSuperFlix = host.contains("superflix")
                     val isStreamBetter = host.contains("streambetter")
                     val isCloudflare = host.contains("cloudflare")
+                    val isKnownPlayerMirror = host.contains("plenoflu") ||
+                        host.contains("vaiquecol") ||
+                        host.contains("filemoon") ||
+                        host.contains("vidhide") ||
+                        host.contains("streamwish") ||
+                        host.contains("earnvids") ||
+                        host.contains("mixdrop") ||
+                        host.contains("bembed") ||
+                        host.contains("supercdn") ||
+                        host.contains("player")
                     val matchesTargetHost = try {
                         val targetHost = canal2TargetUrl?.let { Uri.parse(it).host?.lowercase() }
                         !targetHost.isNullOrBlank() && (host == targetHost || host.endsWith(".$targetHost"))
                     } catch (_: Exception) {
                         false
                     }
-                    if (!isSuperFlix && !isStreamBetter && !isCloudflare && !matchesTargetHost) {
+                    if (!isSuperFlix && !isStreamBetter && !isCloudflare && !isKnownPlayerMirror && !matchesTargetHost) {
                         return true
                     }
                 }
@@ -716,6 +741,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopExtractorWebViewOnly() {
         canal2Active = false
+        canal2PrewarmOnly = false
         canal2ExtractorMode = false
         canal2UiMode = ExtractorUiMode.HIDDEN
         canal2TargetUrl = null
@@ -737,6 +763,7 @@ class MainActivity : AppCompatActivity() {
         nativeStreamProxy.clearSession()
         canal2StreamSessionId = null
         canal2IntroPlaying = false
+        canal2PrewarmOnly = false
         stopExtractorWebViewOnly()
         if (canal2NativeFullscreen) {
             canal2NativeFullscreen = false
@@ -775,7 +802,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun hasDisguisedStreamKeyword(lower: String): Boolean {
         return lower.contains("m3u8") ||
+            lower.contains(".m3u") ||
             lower.contains("/hls") ||
+            lower.contains("/hlsv") ||
+            lower.contains("type=hls") ||
+            lower.contains("format=hls") ||
             lower.contains("playlist") ||
             lower.contains("manifest") ||
             lower.contains("master")
@@ -783,16 +814,35 @@ class MainActivity : AppCompatActivity() {
 
     private fun isPotentialNativeStreamUrl(lower: String, pathLower: String): Boolean {
         return lower.contains(".m3u8") ||
+            lower.contains(".m3u") ||
             lower.contains(".mp4") ||
             lower.contains(".webm") ||
             lower.contains(".mkv") ||
             lower.contains("mime=application/vnd.apple.mpegurl") ||
             pathLower.endsWith(".txt") ||
             lower.contains("/hls") ||
+            lower.contains("/hlsv") ||
             lower.contains("/stream/") ||
+            lower.contains("type=hls") ||
+            lower.contains("format=hls") ||
             lower.contains("playlist") ||
             lower.contains("manifest") ||
             pathLower.contains("master")
+    }
+
+    private fun dispatchNativeStreamReady(result: NativeStreamProxy.CaptureResult) {
+        val payload = JSONObject().apply {
+            put("channel", result.channel)
+            put("sessionId", result.sessionId)
+            put("streamUrl", result.streamUrl)
+            put("streamKind", result.streamKind)
+            put("subtitles", JSONArray(result.subtitlesJson))
+            put("bumperStripped", result.bumperStripped)
+        }.toString()
+        binding.webView.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('loveflix:native-stream-ready', { detail: $payload }));",
+            null
+        )
     }
 
     private fun probeCandidateAsync(
@@ -821,19 +871,11 @@ class MainActivity : AppCompatActivity() {
                 if (!canal2Active || canal2StreamSessionId != result.sessionId) {
                     return@runOnUiThread
                 }
+                val wasPrewarmOnly = canal2PrewarmOnly
                 stopExtractorWebViewOnly()
-                val payload = JSONObject().apply {
-                    put("channel", result.channel)
-                    put("sessionId", result.sessionId)
-                    put("streamUrl", result.streamUrl)
-                    put("streamKind", result.streamKind)
-                    put("subtitles", JSONArray(result.subtitlesJson))
-                    put("bumperStripped", result.bumperStripped)
-                }.toString()
-                binding.webView.evaluateJavascript(
-                    "window.dispatchEvent(new CustomEvent('loveflix:native-stream-ready', { detail: $payload }));",
-                    null
-                )
+                if (!wasPrewarmOnly) {
+                    dispatchNativeStreamReady(result)
+                }
             }
         }
     }
@@ -863,6 +905,63 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun prewarmNativeChannel(
+            channel: Int,
+            url: String,
+            audioPref: String
+        ) {
+            if (!Canal2Automation.isAllowedCanal2Url(url)) return
+            val safeChannel = if (channel == 3) 3 else 2
+            val safeAudio = if (audioPref == "original") "original" else "pt"
+            runOnUiThread {
+                // Never interrupt an active full player extraction
+                if (canal2Active && !canal2PrewarmOnly) return@runOnUiThread
+                if (canal2Active && canal2PrewarmOnly && canal2Channel == safeChannel && canal2TargetUrl == url && canal2AudioPref == safeAudio) {
+                    return@runOnUiThread
+                }
+                val ua = binding.canal2WebView.settings.userAgentString
+                val sid = nativeStreamProxy.startSession(safeChannel, safeAudio, ua, url)
+                val cached = nativeStreamProxy.tryRestoreCachedCapture(sid, safeChannel, url, safeAudio)
+                if (cached != null) {
+                    // Already warm in LRU cache
+                    nativeStreamProxy.clearSession()
+                    canal2StreamSessionId = null
+                    stopExtractorWebViewOnly()
+                    return@runOnUiThread
+                }
+                canal2StreamSessionId = sid
+                canal2Channel = safeChannel
+                canal2Active = true
+                canal2PrewarmOnly = true
+                canal2ExtractorMode = true
+                canal2UiMode = ExtractorUiMode.HIDDEN
+                canal2TargetUrl = url
+                canal2LastEmbedUrl = null
+                canal2AudioPref = safeAudio
+                canal2IntroPlaying = true
+                canal2WrapperHtml = null
+                refreshCanal2DocumentStartScript(url)
+                applyCanal2Bounds("""{"left":0,"top":0,"width":1,"height":1,"visible":true}""")
+                binding.canal2WebView.loadUrl(url)
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelPrewarm() {
+            runOnUiThread {
+                if (canal2PrewarmOnly) {
+                    closeCanal2Native()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun invalidateNativeChannelCache(channel: Int, url: String) {
+            val safeChannel = if (channel == 3) 3 else 2
+            nativeStreamProxy.invalidateCache(safeChannel, url)
+        }
+
+        @JavascriptInterface
         fun openNativeChannel(
             channel: Int,
             url: String,
@@ -872,21 +971,54 @@ class MainActivity : AppCompatActivity() {
         ) {
             if (!Canal2Automation.isAllowedCanal2Url(url)) return
             val safeChannel = if (channel == 3) 3 else 2
+            val safeAudio = if (audioPref == "original") "original" else "pt"
             runOnUiThread {
-                val sid = nativeStreamProxy.startSession(
-                    safeChannel,
-                    audioPref,
-                    binding.canal2WebView.settings.userAgentString
-                )
+                // Promote matching in-flight background pre-warm seamlessly without reloading Turnstile/player
+                if (
+                    canal2Active &&
+                    canal2PrewarmOnly &&
+                    canal2Channel == safeChannel &&
+                    canal2TargetUrl == url &&
+                    canal2AudioPref == safeAudio &&
+                    !canal2StreamSessionId.isNullOrBlank()
+                ) {
+                    canal2PrewarmOnly = false
+                    canal2IntroPlaying = introPlaying
+                    applyCanal2Bounds(boundsJson)
+                    val jsFlag = if (introPlaying) "true" else "false"
+                    binding.canal2WebView.evaluateJavascript(
+                        "window.__lfSetIntroState && window.__lfSetIntroState($jsFlag);",
+                        null
+                    )
+                    return@runOnUiThread
+                }
+
+                val ua = binding.canal2WebView.settings.userAgentString
+                val sid = nativeStreamProxy.startSession(safeChannel, safeAudio, ua, url)
                 canal2StreamSessionId = sid
                 canal2Channel = safeChannel
+                canal2PrewarmOnly = false
+                canal2AudioPref = safeAudio
+                canal2IntroPlaying = introPlaying
+
+                // Check 6-minute warm capture cache for instant playback
+                val cached = nativeStreamProxy.tryRestoreCachedCapture(sid, safeChannel, url, safeAudio)
+                if (cached != null) {
+                    stopExtractorWebViewOnly()
+                    canal2StreamSessionId = sid
+                    binding.webView.postDelayed({
+                        if (canal2StreamSessionId == sid) {
+                            dispatchNativeStreamReady(cached)
+                        }
+                    }, 40L)
+                    return@runOnUiThread
+                }
+
                 canal2Active = true
                 canal2ExtractorMode = true
                 canal2UiMode = ExtractorUiMode.HIDDEN
                 canal2TargetUrl = url
                 canal2LastEmbedUrl = null
-                canal2AudioPref = if (audioPref == "original") "original" else "pt"
-                canal2IntroPlaying = introPlaying
                 canal2WrapperHtml = null
                 refreshCanal2DocumentStartScript(url)
                 applyCanal2Bounds(boundsJson)
@@ -903,10 +1035,13 @@ class MainActivity : AppCompatActivity() {
             introPlaying: Boolean,
             boundsJson: String
         ) {
-            // Never expose a third-party UI or Turnstile challenge; cleanly notify unavailable to switch channel
+            // Never expose a third-party UI or Turnstile challenge; cleanly notify unavailable on the chosen channel
             runOnUiThread {
+                val wasPrewarmOnly = canal2PrewarmOnly
                 closeCanal2Native()
-                dispatchEventToMainWebView("loveflix:canal2-unavailable")
+                if (!wasPrewarmOnly) {
+                    dispatchEventToMainWebView("loveflix:canal2-unavailable")
+                }
             }
         }
 
@@ -1045,16 +1180,38 @@ class MainActivity : AppCompatActivity() {
                 val x = w * xRatio
                 val y = h * yRatio
                 val downTime = SystemClock.uptimeMillis()
+
+                val props = arrayOf(
+                    MotionEvent.PointerProperties().apply {
+                        id = 0
+                        toolType = MotionEvent.TOOL_TYPE_FINGER
+                    }
+                )
+                val downCoords = arrayOf(
+                    MotionEvent.PointerCoords().apply {
+                        this.x = x
+                        this.y = y
+                        pressure = 0.85f
+                        size = 0.08f
+                    }
+                )
+
                 val downEvent = MotionEvent.obtain(
                     downTime,
                     downTime,
                     MotionEvent.ACTION_DOWN,
-                    x,
-                    y,
+                    1,
+                    props,
+                    downCoords,
+                    0,
+                    0,
+                    1f,
+                    1f,
+                    0,
+                    0,
+                    InputDevice.SOURCE_TOUCHSCREEN,
                     0
-                ).apply {
-                    source = InputDevice.SOURCE_TOUCHSCREEN
-                }
+                )
                 try {
                     webView.dispatchTouchEvent(downEvent)
                 } finally {
@@ -1063,23 +1220,71 @@ class MainActivity : AppCompatActivity() {
 
                 webView.postDelayed({
                     if (!canal2Active || binding.canal2Container.visibility != View.VISIBLE) return@postDelayed
+                    val moveTime = SystemClock.uptimeMillis()
+                    val moveCoords = arrayOf(
+                        MotionEvent.PointerCoords().apply {
+                            this.x = x + 0.6f
+                            this.y = y + 0.4f
+                            pressure = 0.85f
+                            size = 0.08f
+                        }
+                    )
+                    val moveEvent = MotionEvent.obtain(
+                        downTime,
+                        moveTime,
+                        MotionEvent.ACTION_MOVE,
+                        1,
+                        props,
+                        moveCoords,
+                        0,
+                        0,
+                        1f,
+                        1f,
+                        0,
+                        0,
+                        InputDevice.SOURCE_TOUCHSCREEN,
+                        0
+                    )
+                    try {
+                        webView.dispatchTouchEvent(moveEvent)
+                    } finally {
+                        moveEvent.recycle()
+                    }
+                }, 22L)
+
+                webView.postDelayed({
+                    if (!canal2Active || binding.canal2Container.visibility != View.VISIBLE) return@postDelayed
                     val upTime = SystemClock.uptimeMillis()
+                    val upCoords = arrayOf(
+                        MotionEvent.PointerCoords().apply {
+                            this.x = x + 0.6f
+                            this.y = y + 0.4f
+                            pressure = 0f
+                            size = 0.08f
+                        }
+                    )
                     val upEvent = MotionEvent.obtain(
                         downTime,
                         upTime,
                         MotionEvent.ACTION_UP,
-                        x,
-                        y,
+                        1,
+                        props,
+                        upCoords,
+                        0,
+                        0,
+                        1f,
+                        1f,
+                        0,
+                        0,
+                        InputDevice.SOURCE_TOUCHSCREEN,
                         0
-                    ).apply {
-                        source = InputDevice.SOURCE_TOUCHSCREEN
-                    }
+                    )
                     try {
                         webView.dispatchTouchEvent(upEvent)
                     } finally {
                         upEvent.recycle()
                     }
-                }, 48L)
+                }, 60L)
             }
             return true
         }
@@ -1101,18 +1306,23 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onFallbackPlayerReady() {
-            // Never swap to a third-party player UI; switch cleanly to an available Love Flix channel
             runOnUiThread {
+                val wasPrewarmOnly = canal2PrewarmOnly
                 closeCanal2Native()
-                dispatchEventToMainWebView("loveflix:canal2-unavailable")
+                if (!wasPrewarmOnly) {
+                    dispatchEventToMainWebView("loveflix:canal2-unavailable")
+                }
             }
         }
 
         @JavascriptInterface
         fun onUnavailable() {
             runOnUiThread {
+                val wasPrewarmOnly = canal2PrewarmOnly
                 closeCanal2Native()
-                dispatchEventToMainWebView("loveflix:canal2-unavailable")
+                if (!wasPrewarmOnly) {
+                    dispatchEventToMainWebView("loveflix:canal2-unavailable")
+                }
             }
         }
     }

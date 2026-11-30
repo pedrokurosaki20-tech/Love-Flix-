@@ -9,11 +9,12 @@ object Canal2Automation {
 
     fun isAllowedCanal2Url(rawUrl: String?): Boolean {
         if (rawUrl.isNullOrBlank()) return false
-        val lower = rawUrl.lowercase(Locale.ROOT)
-        return lower.startsWith("https://superflixapi.") ||
-            lower.startsWith("http://superflixapi.") ||
-            lower.startsWith("https://streambetter.") ||
-            lower.startsWith("http://streambetter.")
+        val lower = rawUrl.trim().lowercase(Locale.ROOT)
+        if (!lower.startsWith("https://") && !lower.startsWith("http://")) return false
+        if (lower.contains("://localhost") || lower.contains("://127.0.0.1") || lower.contains("://10.") || lower.contains("://192.168.")) {
+            return false
+        }
+        return !AdBlocker.isBlockedUrl(rawUrl, true)
     }
 
     fun buildEmbedWrapperHtml(
@@ -325,13 +326,12 @@ object Canal2Automation {
                                         } else if (
                                             typeof res.clone === 'function' &&
                                             ct.indexOf('audio/') !== 0 &&
-                                            ct.indexOf('image/') !== 0 &&
-                                            ct.indexOf('font/') !== 0 &&
-                                            !/\.(ts|m4s|aac|m4a|mp3|opus|png|jpe?g|webp|gif|svg|woff2?)(\?|$)/i.test(finalUrl) &&
+                                            !/\.(ts|m4s|aac|m4a|mp3|opus|svg|ico)(\?|$)/i.test(finalUrl) &&
                                             (cl === 0 || cl <= 2097152)
                                         ) {
+                                            var isImgOrFontExt = /\.(png|jpe?g|webp|gif|woff2?)(\?|$)/i.test(finalUrl);
                                             var cloned = res.clone();
-                                            if (ct.indexOf('json') !== -1 || ct.indexOf('text/') === 0 || ct === '' || ct.indexOf('javascript') !== -1) {
+                                            if (!isImgOrFontExt && (ct.indexOf('json') !== -1 || ct.indexOf('text/') === 0 || ct === '' || ct.indexOf('javascript') !== -1)) {
                                                 cloned.text().then(function(txt) {
                                                     if (!txt) return;
                                                     if (txt.trimStart().indexOf('#EXTM3U') === 0) {
@@ -340,12 +340,12 @@ object Canal2Automation {
                                                         scanTextForStreamUrls(txt);
                                                     }
                                                 }).catch(function() {});
-                                            } else if (cloned.body && typeof cloned.body.getReader === 'function' && typeof TextDecoder === 'function') {
+                                            } else if ((!isImgOrFontExt || cl === 0 || cl <= 524288) && cloned.body && typeof cloned.body.getReader === 'function' && typeof TextDecoder === 'function') {
                                                 var reader = cloned.body.getReader();
                                                 reader.read().then(function(chunk) {
                                                     try { reader.cancel(); } catch (e) {}
                                                     if (chunk && chunk.value) {
-                                                        var head = new TextDecoder('utf-8', { fatal: false }).decode(chunk.value.slice(0, 64));
+                                                        var head = new TextDecoder('utf-8', { fatal: false }).decode(chunk.value.slice(0, 96));
                                                         if (head && head.trimStart().indexOf('#EXTM3U') === 0) {
                                                             reportStreamCandidate(finalUrl, 'hls');
                                                         }
@@ -785,8 +785,8 @@ object Canal2Automation {
                                         var rUrl = entries[r] && entries[r].name ? entries[r].name : '';
                                         if (!rUrl || !/^https?:\/\//i.test(rUrl)) continue;
                                         var rLower = rUrl.toLowerCase();
-                                        if (/\.(ts|m4s|js|css|png|jpe?g|webp|gif|svg|woff2?|ico)(\?|$)/i.test(rLower)) continue;
-                                        if (/(\.m3u8(\?|$)|master\.txt(\?|$)|\/hls\/|playlist|manifest)/i.test(rLower)) {
+                                        if (/\.(ts|m4s|js|css|png|jpe?g|webp|gif|svg|woff2?|ico)(\?|$)/i.test(rLower) && !/(\/hlsv|\/hls\/|m3u8|playlist|manifest)/i.test(rLower)) continue;
+                                        if (/(\.m3u8(\?|$)|master\.txt(\?|$)|\/hlsv|\/hls\/|playlist|manifest)/i.test(rLower)) {
                                             reportStreamCandidate(rUrl, 'hls');
                                         } else if (/\.(mp4|webm|mkv)(\?|$)/i.test(rLower)) {
                                             reportStreamCandidate(rUrl, 'mp4');
@@ -803,7 +803,7 @@ object Canal2Automation {
                         for (var i = 0; i < videos.length; i++) {
                             var v = videos[i];
                             var vSrc = v.currentSrc || v.src || '';
-                            if (vSrc && vSrc.indexOf('blob:') !== 0 && (!isFinite(v.duration) || v.duration > 45)) {
+                            if (vSrc && vSrc.indexOf('blob:') !== 0 && (!isFinite(v.duration) || v.duration > 90)) {
                                 reportStreamCandidate(vSrc, /\.m3u8(\?|$)/i.test(vSrc) ? 'hls' : '');
                             }
                             var sources = v.querySelectorAll ? v.querySelectorAll('source') : [];
@@ -1274,6 +1274,7 @@ object Canal2Automation {
                     var playerMountedAt = 0;
                     var centerTapAttempts = 0;
                     var lastCenterTapAt = 0;
+                    var lastPlayerMountSig = '';
                     var serverSwitchAttempted = false;
                     var fallbackReadySent = false;
                     var subframeErrorSent = false;
@@ -1346,10 +1347,19 @@ object Canal2Automation {
 
                     function triggerExtractorCenterPlayIfNeeded() {
                         if (!isExtractorMode() || hasCapturedStreamNative()) return;
-                        if (centerTapAttempts >= 5) return;
                         var mountedForMs = Date.now() - playerMountedAt;
-                        if (mountedForMs < 1100) return;
-                        if (lastCenterTapAt > 0 && (Date.now() - lastCenterTapAt) < 1600) return;
+                        if (mountedForMs < 900) return;
+                        var frames = document.querySelectorAll('iframe:not([src*="cloudflare"]):not([src*="turnstile"])');
+                        var sig = String(frames.length) + '|';
+                        for (var fi = 0; fi < frames.length; fi++) {
+                            sig += (frames[fi].getAttribute('src') || '') + ';';
+                        }
+                        if (sig !== lastPlayerMountSig) {
+                            lastPlayerMountSig = sig;
+                            centerTapAttempts = 0;
+                        }
+                        if (centerTapAttempts >= 8) return;
+                        if (lastCenterTapAt > 0 && (Date.now() - lastCenterTapAt) < 1250) return;
                         lastCenterTapAt = Date.now();
                         centerTapAttempts += 1;
                         var nx = 0.5;
@@ -1423,9 +1433,9 @@ object Canal2Automation {
                             return;
                         }
 
-                        // 2. If Turnstile widget stalls > 2.0s, silently tap its checkbox area behind WebView
+                        // 2. If Turnstile widget stalls > 2.2s, silently tap its checkbox area behind WebView (max 2x, 3.8s apart)
                         var elapsed = now - turnstileFirstSeenAt;
-                        if (elapsed >= 2000 && turnstileTapCount < 3 && (now - turnstileLastActionAt) >= 2200) {
+                        if (elapsed >= 2200 && turnstileTapCount < 2 && (turnstileLastActionAt === 0 || (now - turnstileLastActionAt) >= 3800)) {
                             var tsIframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
                             var widgetEl = (tsIframe && isVisibleEl(tsIframe))
                                 ? tsIframe
@@ -1455,11 +1465,11 @@ object Canal2Automation {
                             }
                         }
 
-                        // 3. After ~12s stalled, try clean reloads; after retries fail, notify unavailable cleanly
-                        if (elapsed >= 12000 && (now - turnstileLastActionAt) >= 1800) {
+                        // 3. After ~8.5s stalled, try clean reloads (max 2); after retries fail, notify unavailable cleanly
+                        if (elapsed >= 8500 && (now - turnstileLastActionAt) >= 1500) {
                             turnstileLastActionAt = now;
                             var reloads = bumpTurnstileReloadCount();
-                            if (reloads <= 3) {
+                            if (reloads <= 2) {
                                 location.reload();
                             } else {
                                 notifyUnavailable();
@@ -1515,7 +1525,7 @@ object Canal2Automation {
                             triggerExtractorCenterPlayIfNeeded();
 
                             var mountedElapsed = Date.now() - playerMountedAt;
-                            if (activeServerKey && !serverSwitchAttempted && mountedElapsed >= 11000) {
+                            if (activeServerKey && !serverSwitchAttempted && mountedElapsed >= 8500) {
                                 var backBtn = findBackButton(nodes);
                                 if (backBtn) {
                                     serverSwitchAttempted = true;
@@ -1530,7 +1540,7 @@ object Canal2Automation {
                                 }
                             }
 
-                            if (!window.__LF_INTRO_PLAYING && mountedElapsed >= 20000) {
+                            if (!window.__LF_INTRO_PLAYING && mountedElapsed >= 15000) {
                                 notifyUnavailable();
                             }
                             return;
@@ -1615,7 +1625,7 @@ object Canal2Automation {
                                 reportVideoAlive();
                             } else {
                                 triggerExtractorCenterPlayIfNeeded();
-                                if (!window.__LF_INTRO_PLAYING && (Date.now() - playerMountedAt) >= 20000) {
+                                if (!window.__LF_INTRO_PLAYING && (Date.now() - playerMountedAt) >= 15000) {
                                     notifyUnavailable();
                                 }
                             }

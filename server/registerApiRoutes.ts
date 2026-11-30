@@ -368,7 +368,13 @@ export function registerApiRoutes(app: Express): void {
       const rawChannel = Number(req.query.channel) || 1;
       const channel: 1 | 2 | 3 = rawChannel === 2 ? 2 : rawChannel === 3 ? 3 : 1;
       const warmOnly = req.query.warm === '1';
-      const allowFallback = req.query.mode === 'json' ? false : req.query.nofallback !== '1';
+      const allowFallback =
+        req.query.mode === 'json' ||
+        req.query.nofallback === '1' ||
+        channel === 2 ||
+        channel === 3
+          ? false
+          : req.query.fallback !== '0';
       const audioPref = req.query.audioPref === 'original' ? 'original' : 'pt';
 
       if (!/^tt\d{4,12}$/i.test(imdb) && !tmdbId) {

@@ -1316,7 +1316,7 @@ export function renderDirectVideoHtml(
       video.addEventListener('loadedmetadata', () => {
         enforceTrimFloor();
         if (!trimRevealDone) {
-          setTimeout(revealTrimVideo, 450);
+          setTimeout(revealTrimVideo, getEffectiveTrimStart() > 0 ? 1800 : 450);
         }
         syncSubtitleTrackMode();
         updateControlIcons();

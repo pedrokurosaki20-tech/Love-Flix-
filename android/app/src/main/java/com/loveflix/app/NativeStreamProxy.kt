@@ -42,6 +42,7 @@ class NativeStreamProxy {
         val sessionId: String,
         val channel: Int,
         val audioPref: String,
+        val targetUrl: String,
         val userAgent: String
     ) {
         @Volatile var capturedUrl: String? = null
@@ -55,20 +56,108 @@ class NativeStreamProxy {
         val subtitleUrlSet = mutableSetOf<String>()
     }
 
+    private data class CachedSubtitle(
+        val rawUrl: String,
+        val label: String,
+        val lang: String
+    )
+
+    private data class CaptureCacheEntry(
+        val channel: Int,
+        val targetUrl: String,
+        val audioPref: String,
+        val streamUrl: String,
+        val streamKind: String,
+        val headers: Map<String, String>,
+        val cookieHeader: String,
+        val prefetchedManifestText: String?,
+        val bumperStripped: Boolean,
+        val subtitles: List<CachedSubtitle>,
+        val cachedAtMs: Long
+    )
+
     private val lock = Any()
     @Volatile
     private var activeSession: SessionState? = null
+    private val captureCache = object : LinkedHashMap<String, CaptureCacheEntry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CaptureCacheEntry>?): Boolean {
+            return size > 12
+        }
+    }
 
-    fun startSession(channel: Int, audioPref: String, userAgent: String? = null): String {
+    private fun buildCacheKey(channel: Int, targetUrl: String, audioPref: String): String {
+        val safeAudio = if (audioPref == "original") "original" else "pt"
+        return "$channel|$targetUrl|$safeAudio"
+    }
+
+    fun startSession(
+        channel: Int,
+        audioPref: String,
+        userAgent: String? = null,
+        targetUrl: String = ""
+    ): String {
         val sid = UUID.randomUUID().toString()
         val safeAudio = if (audioPref == "original") "original" else "pt"
         val cleanUa = userAgent
             ?.takeIf { it.isNotBlank() && !it.contains('\r') && !it.contains('\n') && it.length <= 512 }
             ?: DEFAULT_USER_AGENT
         synchronized(lock) {
-            activeSession = SessionState(sid, channel, safeAudio, cleanUa)
+            activeSession = SessionState(sid, channel, safeAudio, targetUrl, cleanUa)
         }
         return sid
+    }
+
+    fun tryRestoreCachedCapture(
+        sid: String,
+        channel: Int,
+        targetUrl: String,
+        audioPref: String
+    ): CaptureResult? {
+        if (targetUrl.isBlank()) return null
+        val key = buildCacheKey(channel, targetUrl, audioPref)
+        val entry: CaptureCacheEntry
+        val session: SessionState
+        synchronized(lock) {
+            session = activeSession ?: return null
+            if (session.sessionId != sid || !session.capturedUrl.isNullOrBlank()) return null
+            val found = captureCache[key] ?: return null
+            if ((System.currentTimeMillis() - found.cachedAtMs) > CACHE_TTL_MS) {
+                captureCache.remove(key)
+                return null
+            }
+            entry = found
+            for (sub in entry.subtitles) {
+                if (session.subtitleUrlSet.add(sub.rawUrl)) {
+                    val encoded = URLEncoder.encode(sub.rawUrl, "UTF-8")
+                    val proxyPath = "/__native_stream/sub.vtt?sid=${Uri.encode(sid)}&u=$encoded"
+                    session.subtitles.add(SubtitleItem(label = sub.label, lang = sub.lang, proxyPath = proxyPath))
+                }
+            }
+        }
+        return commitCapture(
+            session = session,
+            sid = sid,
+            url = entry.streamUrl,
+            kind = entry.streamKind,
+            headers = entry.headers,
+            cookieHeader = entry.cookieHeader,
+            prefetchedManifest = entry.prefetchedManifestText,
+            bumperStripped = entry.bumperStripped,
+            saveToCache = false
+        )
+    }
+
+    fun invalidateCache(channel: Int, targetUrl: String) {
+        if (targetUrl.isBlank()) return
+        val prefix = "$channel|$targetUrl|"
+        synchronized(lock) {
+            val it = captureCache.keys.iterator()
+            while (it.hasNext()) {
+                if (it.next().startsWith(prefix)) {
+                    it.remove()
+                }
+            }
+        }
     }
 
     fun clearSession() {
@@ -170,12 +259,12 @@ class NativeStreamProxy {
         val mergedCookie = resolveCookieHeader(candidateUrl, cookieHeader)
         val headerStrategies = buildProbeHeaderStrategies(cleanHeaders, candidateUrl, embedReferer)
         val lower = candidateUrl.lowercase(Locale.ROOT)
-        val expectHls = hintKind == "hls" || lower.contains(".m3u8") || lower.contains("m3u8")
+        val expectHls = hintKind == "hls" || lower.contains(".m3u8") || lower.contains("m3u8") || lower.contains("/hlsv")
         val expectMp4 = hintKind == "mp4" || lower.contains(".mp4") || lower.contains(".webm") || lower.contains(".mkv")
 
         return try {
             if (expectHls || !expectMp4) {
-                probeHlsCandidate(session, sid, candidateUrl, headerStrategies, mergedCookie)
+                probeHlsCandidate(session, sid, candidateUrl, headerStrategies, mergedCookie, hintKind)
                     ?: if (!expectHls) probeDirectMediaCandidate(session, sid, candidateUrl, headerStrategies, mergedCookie) else null
             } else {
                 probeDirectMediaCandidate(session, sid, candidateUrl, headerStrategies, mergedCookie)
@@ -263,13 +352,14 @@ class NativeStreamProxy {
         sid: String,
         candidateUrl: String,
         headerStrategies: List<Map<String, String>>,
-        cookieHeader: String
+        cookieHeader: String,
+        hintKind: String?
     ): CaptureResult? {
         for ((idx, headers) in headerStrategies.withIndex()) {
             val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = null, timeoutMs = 8000)
             try {
                 val status = conn.responseCode
-                if (status == 401 || status == 403) {
+                if (status == 400 || status == 401 || status == 403 || status == 404 || status == 422) {
                     if (idx < headerStrategies.lastIndex) continue
                     return null
                 }
@@ -278,7 +368,7 @@ class NativeStreamProxy {
 
                 if (contentType.startsWith("video/")) {
                     val len = parseTotalLength(conn)
-                    if (len in 1L..2_499_999L) return null
+                    if (len in 1L..7_999_999L) return null
                     return commitCapture(
                         session = session,
                         sid = sid,
@@ -291,9 +381,9 @@ class NativeStreamProxy {
                     )
                 }
 
-                val isExplicitHlsUrl = candidateUrl.lowercase(Locale.ROOT).contains(".m3u8")
+                val isExplicitHls = hintKind == "hls" || candidateUrl.lowercase(Locale.ROOT).contains(".m3u8")
                 if (
-                    !isExplicitHlsUrl &&
+                    !isExplicitHls &&
                     (contentType.startsWith("image/") ||
                         contentType.startsWith("font/") ||
                         contentType.startsWith("audio/") ||
@@ -318,37 +408,38 @@ class NativeStreamProxy {
                     }
                     val firstVariantUrl = findFirstVideoVariantUrl(text, resolvedUrl)
                     if (!firstVariantUrl.isNullOrBlank() && isSafeExternalHttpUrl(firstVariantUrl)) {
-                        val variantConn = openUpstreamConnection(
-                            firstVariantUrl,
-                            headers,
-                            resolveCookieHeader(firstVariantUrl, cookieHeader),
-                            rangeHeader = null,
-                            timeoutMs = 7000
-                        )
+                        var rejectedAsBumper = false
                         try {
-                            val vStatus = variantConn.responseCode
-                            if (vStatus == 401 || vStatus == 403) {
-                                if (idx < headerStrategies.lastIndex) continue
-                                return null
-                            }
-                            if (vStatus !in 200..299) return null
-                            val vBytes = readBoundedBytes(variantConn.inputStream, 2 * 1024 * 1024) ?: return null
-                            val vText = vBytes.toString(Charsets.UTF_8)
-                            if (!vText.trimStart().startsWith("#EXTM3U")) return null
-                            if (!vText.contains("#EXT-X-STREAM-INF")) {
-                                val vIsVod = vText.contains("#EXT-X-ENDLIST")
-                                val vAnalysis = analyzeMediaPlaylist(vText)
-                                if (vIsVod && vAnalysis.totalDurationSec in 0.1..44.9) {
-                                    // Master points to a short ad/selo bumper clip
-                                    return null
+                            val variantConn = openUpstreamConnection(
+                                firstVariantUrl,
+                                headers,
+                                resolveCookieHeader(firstVariantUrl, cookieHeader),
+                                rangeHeader = null,
+                                timeoutMs = 6000
+                            )
+                            try {
+                                val vStatus = variantConn.responseCode
+                                if (vStatus in 200..299) {
+                                    val vBytes = readBoundedBytes(variantConn.inputStream, 2 * 1024 * 1024)
+                                    val vText = vBytes?.toString(Charsets.UTF_8) ?: ""
+                                    if (vText.trimStart().startsWith("#EXTM3U") && !vText.contains("#EXT-X-STREAM-INF")) {
+                                        val vIsVod = vText.contains("#EXT-X-ENDLIST")
+                                        val vAnalysis = analyzeMediaPlaylist(vText)
+                                        if (vIsVod && vAnalysis.totalDurationSec in 0.1..89.9) {
+                                            // Master points to a short ad/selo/decoy clip
+                                            rejectedAsBumper = true
+                                        } else if (vAnalysis.bumperTrimmedText != null) {
+                                            strippedBumper = true
+                                        }
+                                    }
                                 }
-                                if (vAnalysis.bumperTrimmedText != null) {
-                                    strippedBumper = true
-                                }
+                            } finally {
+                                variantConn.disconnect()
                             }
-                        } finally {
-                            variantConn.disconnect()
+                        } catch (_: Exception) {
+                            // Keep valid master manifest; subresource proxy retries alternative header strategies
                         }
+                        if (rejectedAsBumper) return null
                     }
                 } else {
                     if (looksLikeAudioOnlyMediaPlaylist(resolvedUrl, text)) {
@@ -356,8 +447,8 @@ class NativeStreamProxy {
                     }
                     val isVod = text.contains("#EXT-X-ENDLIST")
                     val analysis = analyzeMediaPlaylist(text)
-                    if (isVod && analysis.totalDurationSec in 0.1..44.9) {
-                        // Too short VOD: likely an ad, bumper, or selo pre-roll clip
+                    if (isVod && analysis.totalDurationSec in 0.1..89.9) {
+                        // Too short VOD: likely an ad, bumper, decoy, or selo pre-roll clip
                         return null
                     }
                     if (analysis.bumperTrimmedText != null) {
@@ -394,7 +485,7 @@ class NativeStreamProxy {
             val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = "bytes=0-1", timeoutMs = 8000)
             try {
                 val status = conn.responseCode
-                if (status == 401 || status == 403) {
+                if (status == 400 || status == 401 || status == 403 || status == 404 || status == 422) {
                     if (idx < headerStrategies.lastIndex) continue
                     return null
                 }
@@ -406,8 +497,8 @@ class NativeStreamProxy {
                 if (!isVideo) return null
 
                 val totalBytes = parseTotalLength(conn)
-                if (totalBytes in 1L..2_499_999L) {
-                    // Too small (< 2.5 MB): likely an intro/ad/selo clip
+                if (totalBytes in 1L..7_999_999L) {
+                    // Too small (< 8 MB): likely an intro/ad/decoy/selo clip
                     return null
                 }
 
@@ -436,7 +527,8 @@ class NativeStreamProxy {
         headers: Map<String, String>,
         cookieHeader: String,
         prefetchedManifest: String?,
-        bumperStripped: Boolean
+        bumperStripped: Boolean,
+        saveToCache: Boolean = true
     ): CaptureResult? {
         val subsJson: String
         synchronized(lock) {
@@ -450,6 +542,7 @@ class NativeStreamProxy {
             session.bumperStripped = bumperStripped
 
             val arr = JSONArray()
+            val cachedSubs = ArrayList<CachedSubtitle>(session.subtitles.size)
             for (sub in session.subtitles) {
                 arr.put(
                     JSONObject().apply {
@@ -458,8 +551,29 @@ class NativeStreamProxy {
                         put("src", sub.proxyPath)
                     }
                 )
+                val rawSubUrl = try { Uri.parse(sub.proxyPath).getQueryParameter("u") ?: "" } catch (_: Exception) { "" }
+                if (rawSubUrl.isNotBlank()) {
+                    cachedSubs.add(CachedSubtitle(rawSubUrl, sub.label, sub.lang))
+                }
             }
             subsJson = arr.toString()
+
+            if (saveToCache && session.targetUrl.isNotBlank()) {
+                val cacheKey = buildCacheKey(session.channel, session.targetUrl, session.audioPref)
+                captureCache[cacheKey] = CaptureCacheEntry(
+                    channel = session.channel,
+                    targetUrl = session.targetUrl,
+                    audioPref = session.audioPref,
+                    streamUrl = url,
+                    streamKind = kind,
+                    headers = LinkedHashMap(headers),
+                    cookieHeader = cookieHeader,
+                    prefetchedManifestText = prefetchedManifest,
+                    bumperStripped = bumperStripped,
+                    subtitles = cachedSubs,
+                    cachedAtMs = System.currentTimeMillis()
+                )
+            }
         }
 
         val proxyStreamUrl = if (kind == "hls") {
@@ -561,7 +675,7 @@ class NativeStreamProxy {
         }
 
         return try {
-            val conn = openUpstreamConnection(
+            val conn = openConnectionWithHeaderFallback(
                 targetUrl,
                 session.headers,
                 resolveCookieHeader(targetUrl, session.cookieHeader),
@@ -585,15 +699,7 @@ class NativeStreamProxy {
                 if (bytes == null) return errorResponse(502, "Empty manifest")
                 val text = bytes.toString(Charsets.UTF_8)
                 if (text.trimStart().startsWith("#EXTM3U")) {
-                    var manifestBody = text
-                    if (!text.contains("#EXT-X-STREAM-INF") && text.contains("#EXT-X-ENDLIST")) {
-                        val subAnalysis = analyzeMediaPlaylist(text)
-                        if (subAnalysis.bumperTrimmedText != null) {
-                            manifestBody = subAnalysis.bumperTrimmedText
-                            session.bumperStripped = true
-                        }
-                    }
-                    val rewrittenText = rewriteManifest(manifestBody, conn.url?.toString() ?: targetUrl, session)
+                    val rewrittenText = rewriteManifest(text, conn.url?.toString() ?: targetUrl, session)
                     val outBytes = rewrittenText.toByteArray(Charsets.UTF_8)
                     val respHeaders = corsHeaders().apply {
                         put("Cache-Control", "no-store")
@@ -664,7 +770,7 @@ class NativeStreamProxy {
         }
 
         return try {
-            val conn = openUpstreamConnection(
+            val conn = openConnectionWithHeaderFallback(
                 targetUrl,
                 session.headers,
                 resolveCookieHeader(targetUrl, session.cookieHeader),
@@ -952,13 +1058,21 @@ class NativeStreamProxy {
         }
 
         // Ignore obvious static binary assets, images, fonts, and individual media segments.
-        // Note: if JS confirmed #EXTM3U content (hintKind == "hls") or URL carries explicit manifest keywords, allow disguised extensions.
+        // When JS explicitly verified #EXTM3U (hintKind == "hls"), allow disguised CDN extensions (e.g. .png/.webp/.woff2).
         val hasDisguisedKeyword = lower.contains("m3u8") ||
+            lower.contains(".m3u") ||
             lower.contains("/hls") ||
+            lower.contains("/hlsv") ||
+            lower.contains("type=hls") ||
+            lower.contains("format=hls") ||
             lower.contains("playlist") ||
             lower.contains("manifest") ||
             lower.contains("master")
-        if (hintKind == "hls" || hasDisguisedKeyword) {
+        if (hintKind == "hls") {
+            if (SEGMENT_OR_MEDIA_CONFIRMED_IGNORED_EXTENSIONS.any { path.endsWith(it) } && !hasDisguisedKeyword) {
+                return false
+            }
+        } else if (hasDisguisedKeyword) {
             if (HLS_CONFIRMED_IGNORED_EXTENSIONS.any { path.endsWith(it) } && !hasDisguisedKeyword) {
                 return false
             }
@@ -966,20 +1080,24 @@ class NativeStreamProxy {
             return false
         }
 
-        // Ignore obvious ad / bumper / selo / preview filenames
+        // Ignore obvious ad / bumper / selo / decoy / preview filenames
         if (BUMPER_URL_HINTS.any { lower.contains(it) }) {
             return false
         }
 
         if (hintKind == "hls" || hintKind == "mp4") return true
         return path.contains(".m3u8") ||
+            path.contains(".m3u") ||
             path.contains(".mp4") ||
             path.contains(".webm") ||
             path.contains(".mkv") ||
             path.contains(".txt") ||
             lower.contains("m3u8") ||
             lower.contains("/hls") ||
+            lower.contains("/hlsv") ||
             lower.contains("/stream/") ||
+            lower.contains("type=hls") ||
+            lower.contains("format=hls") ||
             lower.contains("playlist") ||
             lower.contains("manifest") ||
             lower.contains("master") ||
@@ -1118,8 +1236,45 @@ class NativeStreamProxy {
         throw IllegalStateException("Too many redirects")
     }
 
+    private fun openConnectionWithHeaderFallback(
+        targetUrl: String,
+        sessionHeaders: Map<String, String>,
+        cookieHeader: String,
+        rangeHeader: String?,
+        timeoutMs: Int
+    ): HttpURLConnection {
+        val strategies = ArrayList<Map<String, String>>(3)
+        strategies.add(sessionHeaders)
+        originOfUrl(targetUrl)?.let { origin ->
+            val selfHeaders = LinkedHashMap(sessionHeaders)
+            selfHeaders["Referer"] = "$origin/"
+            selfHeaders["Origin"] = origin
+            strategies.add(selfHeaders)
+        }
+        val cleanNoRef = LinkedHashMap<String, String>()
+        for ((k, v) in sessionHeaders) {
+            if (!k.equals("referer", true) && !k.equals("origin", true)) {
+                cleanNoRef[k] = v
+            }
+        }
+        strategies.add(cleanNoRef)
+
+        var lastConn: HttpURLConnection? = null
+        for ((idx, stratHeaders) in strategies.withIndex()) {
+            val conn = openUpstreamConnection(targetUrl, stratHeaders, cookieHeader, rangeHeader, timeoutMs)
+            val code = conn.responseCode
+            if ((code == 400 || code == 401 || code == 403) && idx < strategies.lastIndex) {
+                conn.disconnect()
+                continue
+            }
+            lastConn = conn
+            break
+        }
+        return lastConn ?: openUpstreamConnection(targetUrl, sessionHeaders, cookieHeader, rangeHeader, timeoutMs)
+    }
+
     private fun fetchTextWithSession(targetUrl: String, session: SessionState, timeoutMs: Int): String? {
-        val conn = openUpstreamConnection(
+        val conn = openConnectionWithHeaderFallback(
             targetUrl,
             session.headers,
             resolveCookieHeader(targetUrl, session.cookieHeader),
@@ -1202,10 +1357,16 @@ class NativeStreamProxy {
     }
 
     companion object {
+        private const val CACHE_TTL_MS = 360_000L
+
         private const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         private val URI_ATTR_PATTERN = Pattern.compile("URI=\"([^\"]+)\"")
+
+        private val SEGMENT_OR_MEDIA_CONFIRMED_IGNORED_EXTENSIONS = listOf(
+            ".ts", ".m4s", ".aac", ".m4a", ".mp3", ".opus", ".vtt", ".srt"
+        )
 
         private val HLS_CONFIRMED_IGNORED_EXTENSIONS = listOf(
             ".png", ".jpg", ".jpeg", ".gif", ".webp",
@@ -1229,7 +1390,16 @@ class NativeStreamProxy {
             "vpaid",
             "/ads/",
             "doubleclick",
-            "lv_0_20261031"
+            "lv_0_20261031",
+            "dummy",
+            "decoy",
+            "placeholder",
+            "sample",
+            "teaser",
+            "trailer",
+            "blank",
+            "clickplay",
+            "fake-video"
         )
     }
 }
