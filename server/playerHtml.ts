@@ -827,6 +827,9 @@ export function renderDirectVideoHtml(
       const notifyParentReadyOnce = () => {
         if (readyPosted) return;
         readyPosted = true;
+        if (gatePaused) {
+          spinner.classList.remove('hidden');
+        }
         postToParent({
           type: 'LOVEFLIX_PLAYER_READY',
           duration: toLogicalDuration(video.duration),

@@ -146,6 +146,7 @@ export async function resolveExternalChannelDirectStream(params: {
     channel: String(params.channel),
     audioPref: params.audioPref,
     mode: 'json',
+    nofallback: '1',
   });
   if (superCdnType === 'tvshow') {
     qs.set('season', String(params.season || 1));

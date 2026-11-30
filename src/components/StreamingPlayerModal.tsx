@@ -87,6 +87,8 @@ export const StreamingPlayerModal: React.FC = () => {
   const [activeIsCinemaExclusive, setActiveIsCinemaExclusive] = useState(false);
 
   const [iframeLoading, setIframeLoading] = useState(false);
+  const [nativeChannelFailed, setNativeChannelFailed] = useState(false);
+  const [nativeRetryNonce, setNativeRetryNonce] = useState(0);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [iframeFillZoom, setIframeFillZoom] = useState(false);
   const [sendingToRoom, setSendingToRoom] = useState(false);
@@ -468,13 +470,23 @@ export const StreamingPlayerModal: React.FC = () => {
     resolvingActiveImdb,
   ]);
 
-  // Auto-switch away if current channel turns out to be unavailable
+  // Auto-switch away if current channel turns out to be unavailable (never fall back from Canal 2/3 into Canal 1)
   useEffect(() => {
     if (!activePlayer || activeAvailableChannels === null || activeAvailableChannels.length === 0) {
       return;
     }
     if (!activeAvailableChannels.includes(activePlayer.channel)) {
-      switchPlayerChannel(activeAvailableChannels[0]);
+      if (activePlayer.channel === 1) {
+        switchPlayerChannel(activeAvailableChannels[0]);
+      } else {
+        const nextExternal = activeAvailableChannels.find((c) => c === 2 || c === 3);
+        if (nextExternal) {
+          switchPlayerChannel(nextExternal);
+        } else {
+          setNativeChannelFailed(true);
+          setIframeLoading(false);
+        }
+      }
     }
   }, [activePlayer, activeAvailableChannels, switchPlayerChannel]);
 
@@ -491,12 +503,18 @@ export const StreamingPlayerModal: React.FC = () => {
           activeAvailableChannels && activeAvailableChannels.length > 0
             ? activeAvailableChannels
             : ([] as Array<1 | 2 | 3>);
-        const nextChannel = pool.find((c) => c !== activePlayer.channel);
+        const currentCh = activePlayer.channel;
+        const nextChannel = pool.find((c) =>
+          c !== currentCh && (currentCh === 1 || c !== 1)
+        );
         setActiveAvailableChannels((prev) =>
-          prev ? prev.filter((c) => c !== activePlayer.channel) : prev
+          prev ? prev.filter((c) => c !== currentCh) : prev
         );
         if (nextChannel) {
           switchPlayerChannel(nextChannel);
+        } else if (currentCh !== 1) {
+          setNativeChannelFailed(true);
+          setIframeLoading(false);
         }
         return;
       }
@@ -656,6 +674,7 @@ export const StreamingPlayerModal: React.FC = () => {
 
   // Track iframe loading spinner whenever channel or episode changes (cleared by LOVEFLIX_PLAYER_READY or safety timeout)
   useEffect(() => {
+    setNativeChannelFailed(false);
     if (activePlayer && !resolvingActiveImdb) {
       setIframeLoading(true);
     } else {
@@ -668,10 +687,17 @@ export const StreamingPlayerModal: React.FC = () => {
     activePlayer?.season,
     activePlayer?.episode,
     resolvingActiveImdb,
+    nativeRetryNonce,
   ]);
 
   useEffect(() => {
     if (!activePlayer || !iframeLoading || resolvingActiveImdb) return;
+    const waitingForNativeExtraction =
+      (activePlayer.channel === 2 || activePlayer.channel === 3) &&
+      isAndroidNativeChannelSupported(activePlayer.channel) &&
+      !nativeCapturedStream;
+    if (waitingForNativeExtraction) return;
+
     const t = setTimeout(() => {
       setIframeLoading(false);
     }, 15000);
@@ -683,6 +709,7 @@ export const StreamingPlayerModal: React.FC = () => {
     activePlayer?.episode,
     iframeLoading,
     resolvingActiveImdb,
+    nativeCapturedStream,
   ]);
 
   // Track browser native fullscreen changes, sync iframe icon state, and body scroll lock
@@ -867,6 +894,7 @@ export const StreamingPlayerModal: React.FC = () => {
   // Native Android Extractor Bridge (Canal 2 & Canal 3): extracts stream into custom player, with invisible Turnstile / auto-server selection
   useEffect(() => {
     setNativeCapturedStream(null);
+    setNativeChannelFailed(false);
     nativeTargetUrlRef.current = null;
     nativeWaitIntroSessionRef.current = null;
 
@@ -881,14 +909,28 @@ export const StreamingPlayerModal: React.FC = () => {
     }
 
     const activeChannel = activePlayer.channel as 2 | 3;
-    const nativeKey = `${activeChannel}-${activePlayer.mediaType}-${activePlayer.id}-${activePlayer.imdbId || 'tmdb'}-${activePlayer.season || 0}-${activePlayer.episode || 0}-${preferredAudio}`;
+    const nativeKey = `${activeChannel}-${activePlayer.mediaType}-${activePlayer.id}-${activePlayer.imdbId || 'tmdb'}-${activePlayer.season || 0}-${activePlayer.episode || 0}-${preferredAudio}-${nativeRetryNonce}`;
     const contentUrlKey = `${activePlayer.mediaType}-${activePlayer.id}-${activePlayer.season || 0}-${activePlayer.episode || 0}`;
     const controller = new AbortController();
     let cancelled = false;
 
+    const failExternalChannel = () => {
+      if (cancelled) return;
+      const avail = activeAvailableChannelsRef.current;
+      const pool = avail && avail.length > 0 ? avail : ([] as Array<1 | 2 | 3>);
+      const nextExternal = pool.find((c) => c !== activeChannel && c !== 1);
+      setActiveAvailableChannels((prev) => (prev ? prev.filter((c) => c !== activeChannel) : prev));
+      if (nextExternal) {
+        switchPlayerChannelRef.current(nextExternal);
+      } else {
+        setNativeChannelFailed(true);
+        setIframeLoading(false);
+      }
+    };
+
     const launchNativeChannel = (targetUrl: string) => {
       if (cancelled || !targetUrl) {
-        if (!cancelled) setIframeLoading(false);
+        if (!cancelled) failExternalChannel();
         return;
       }
       nativeCanal2ActiveKeyRef.current = nativeKey;
@@ -919,7 +961,7 @@ export const StreamingPlayerModal: React.FC = () => {
     setIframeLoading(true);
 
     const prefetchedUrl =
-      activeChannelUrlsRef.current?.key === contentUrlKey
+      nativeRetryNonce === 0 && activeChannelUrlsRef.current?.key === contentUrlKey
         ? activeChannelUrlsRef.current.urls[activeChannel]
         : undefined;
 
@@ -938,33 +980,15 @@ export const StreamingPlayerModal: React.FC = () => {
       })
         .then((res) => {
           if (cancelled) return;
-          if (!res.available) {
-            const avail = activeAvailableChannelsRef.current;
-            const pool = avail && avail.length > 0 ? avail : ([1, 2, 3] as Array<1 | 2 | 3>);
-            const next = pool.find((c) => c !== activeChannel);
-            setActiveAvailableChannels((prev) => (prev ? prev.filter((c) => c !== activeChannel) : prev));
-            if (next) {
-              switchPlayerChannelRef.current(next);
-            } else {
-              setActiveAvailableChannels([]);
-            }
-            return;
-          }
-
-          if (res.resolvedChannel !== activeChannel) {
-            switchPlayerChannelRef.current(res.resolvedChannel);
-            return;
-          }
-
-          if (!res.url) {
-            setIframeLoading(false);
+          if (!res.available || res.resolvedChannel !== activeChannel || !res.url) {
+            failExternalChannel();
             return;
           }
 
           launchNativeChannel(res.url);
         })
         .catch(() => {
-          if (!cancelled) setIframeLoading(false);
+          if (!cancelled) failExternalChannel();
         });
     }
 
@@ -990,6 +1014,7 @@ export const StreamingPlayerModal: React.FC = () => {
     resolvingActiveImdb,
     preferredAudio,
     shouldShowNativeFloatingControls,
+    nativeRetryNonce,
   ]);
 
   // Keep Android Extractor WebView intro mute/visibility synchronized until stream is captured
@@ -1067,20 +1092,28 @@ export const StreamingPlayerModal: React.FC = () => {
       const pool =
         activeAvailableChannels && activeAvailableChannels.length > 0
           ? activeAvailableChannels
-          : ([1, 2, 3] as Array<1 | 2 | 3>);
-      const nextChannel = pool.find((c) => c !== currentCh);
+          : ([] as Array<1 | 2 | 3>);
+      const nextChannel = pool.find((c) => c !== currentCh && (currentCh === 1 || c !== 1));
       setActiveAvailableChannels((prev) => (prev ? prev.filter((c) => c !== currentCh) : prev));
       if (nextChannel) {
         switchPlayerChannel(nextChannel);
       } else {
-        setActiveAvailableChannels([]);
+        setNativeChannelFailed(true);
+        setIframeLoading(false);
       }
     };
+
+    // Watchdog: if native extraction still hasn't produced a stream after 40s, handle cleanly (never black screen)
+    const extractionWatchdog = !nativeCapturedStream
+      ? setTimeout(() => {
+          onNativeUnavailable();
+        }, 40000)
+      : null;
 
     const onNativeNoVideoMessage = (ev: MessageEvent) => {
       const d = ev.data;
       if (!d || typeof d !== 'object' || d.type !== 'LOVEFLIX_NATIVE_NO_VIDEO') return;
-      // Never switch into a third-party UI or black screen; switch cleanly to an available Love Flix channel
+      // Never switch into a third-party UI or black screen; retry/switch cleanly
       onNativeUnavailable();
     };
 
@@ -1094,6 +1127,7 @@ export const StreamingPlayerModal: React.FC = () => {
     window.addEventListener('loveflix:canal2-unavailable', onNativeUnavailable);
 
     return () => {
+      if (extractionWatchdog) clearTimeout(extractionWatchdog);
       window.removeEventListener('message', onNativeNoVideoMessage);
       window.removeEventListener('loveflix:native-stream-ready', onNativeStreamReady);
       window.removeEventListener('loveflix:canal2-video-alive', onVideoAlive);
@@ -1107,6 +1141,7 @@ export const StreamingPlayerModal: React.FC = () => {
     useNativeExtractor,
     activePlayer,
     activeAvailableChannels,
+    nativeCapturedStream,
     preferredAudio,
     handleClosePlayer,
     handleToggleFullscreen,
@@ -1348,7 +1383,11 @@ export const StreamingPlayerModal: React.FC = () => {
             </div>
           )}
 
-          {(resolvingActiveImdb || iframeLoading) && !noPlayerChannelsAvailable && !effectiveIsPlayingIntro ? (
+          {!activeIsCinemaExclusive &&
+          !noPlayerChannelsAvailable &&
+          !nativeChannelFailed &&
+          !effectiveIsPlayingIntro &&
+          (resolvingActiveImdb || iframeLoading || !shouldMountIframe || !streamSrc) ? (
             <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/90 pointer-events-none">
               <Loader2 className="w-8 h-8 animate-spin text-[#E50914]" />
             </div>
@@ -1379,6 +1418,53 @@ export const StreamingPlayerModal: React.FC = () => {
                 >
                   Voltar ao catálogo
                 </button>
+              </div>
+            </div>
+          ) : nativeChannelFailed ? (
+            <div className="w-full h-full flex items-center justify-center p-6 text-center bg-[#080808]">
+              <div className="max-w-md rounded-2xl bg-[#121212] border border-white/10 p-7 space-y-4">
+                <p className="text-base font-bold text-white">
+                  Canal {activePlayer.channel} indisponível no momento
+                </p>
+                <p className="text-xs sm:text-sm text-[#A1A1A1] leading-relaxed">
+                  Não foi possível iniciar a transmissão pelo Canal {activePlayer.channel} neste título. Você pode tentar novamente ou escolher outro canal disponível.
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNativeChannelFailed(false);
+                      setNativeCapturedStream(null);
+                      setIframeLoading(true);
+                      setNativeRetryNonce((n) => n + 1);
+                    }}
+                    className="px-5 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#FF253A] text-xs font-bold text-white transition-colors cursor-pointer"
+                  >
+                    Tentar Canal {activePlayer.channel}
+                  </button>
+                  {(activeAvailableChannels || [])
+                    .filter((ch) => ch !== activePlayer.channel)
+                    .map((ch) => (
+                      <button
+                        key={ch}
+                        type="button"
+                        onClick={() => {
+                          setNativeChannelFailed(false);
+                          switchPlayerChannel(ch);
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-[#1C1C1C] hover:bg-white/15 border border-white/15 text-xs font-bold text-white transition-colors cursor-pointer"
+                      >
+                        Ir para Canal {ch}
+                      </button>
+                    ))}
+                  <button
+                    type="button"
+                    onClick={handleClosePlayer}
+                    className="px-4 py-2.5 rounded-xl bg-transparent hover:bg-white/10 border border-white/10 text-xs font-semibold text-[#A1A1A1] hover:text-white transition-colors cursor-pointer"
+                  >
+                    Voltar
+                  </button>
+                </div>
               </div>
             </div>
           ) : noPlayerChannelsAvailable ? (

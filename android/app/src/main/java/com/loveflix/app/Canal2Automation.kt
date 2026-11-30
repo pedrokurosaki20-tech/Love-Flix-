@@ -266,14 +266,15 @@ object Canal2Automation {
                             if (!txt || typeof txt !== 'string' || txt.length > 524288) return;
                             if (txt.trimStart().indexOf('#EXTM3U') === 0) return;
                             var norm = txt.replace(/\\\//g, '/');
-                            var urlMatches = norm.match(/https?:\/\/[^\s"'<>\\`]+/gi);
+                            var urlMatches = norm.match(/(?:https?:)?\/\/[^\s"'<>\\`]+|\/[^\s"'<>\\`]+?\.(?:m3u8|mp4|webm|mkv|vtt|srt|txt)(?:\?[^\s"'<>\\`]*)?|\/(?:hls|stream|playlist|manifest)\/[^\s"'<>\\`]*/gi);
                             if (!urlMatches) return;
                             for (var i = 0; i < urlMatches.length; i++) {
                                 var cand = urlMatches[i].replace(/[,;}\]]+$/, '');
+                                if (cand.length < 6) continue;
                                 var lc = cand.toLowerCase();
                                 if (/\.(vtt|srt)(\?|$)/i.test(lc)) {
                                     reportSubtitleCandidate(cand, '', '');
-                                } else if (/(\.m3u8(\?|$)|\/hls\/|playlist|manifest|master\.txt(\?|$))/i.test(lc)) {
+                                } else if (/(\.m3u8(\?|$)|\/hls(\/|\?|$)|\/stream\/|playlist|manifest|master(\.txt|\.json)?(\?|$))/i.test(lc)) {
                                     reportStreamCandidate(cand, 'hls');
                                 } else if (/\.(mp4|webm|mkv)(\?|$)/i.test(lc)) {
                                     reportStreamCandidate(cand, 'mp4');
@@ -686,9 +687,14 @@ object Canal2Automation {
                         if (!doc || !doc.querySelectorAll) return;
                         var active = !!window.__LF_INTRO_PLAYING;
                         var extractorActive = isExtractorMode();
-                        if (extractorActive && !hasCapturedStreamNative() && !isControlFrame) {
-                            kickSubframePlayInDoc(doc);
-                            return;
+                        if (extractorActive && !hasCapturedStreamNative()) {
+                            var canKickControlTopPlayer = isControlFrame &&
+                                findServerCandidates(getClickableNodes()).length === 0 &&
+                                hasDirectPlayerMounted(doc);
+                            if (!isControlFrame || canKickControlTopPlayer) {
+                                kickSubframePlayInDoc(doc);
+                                return;
+                            }
                         }
                         var medias = doc.querySelectorAll('video, audio');
                         for (var i = 0; i < medias.length; i++) {
@@ -1029,11 +1035,19 @@ object Canal2Automation {
                         var cur = el;
                         for (var depth = 0; depth < 3 && cur && cur !== document.body; depth++) {
                             if (cur.getAttribute) {
-                                if (cur.getAttribute('aria-selected') === 'true' || cur.getAttribute('aria-pressed') === 'true') return true;
-                                if (cur.getAttribute('data-active') === 'true' || cur.getAttribute('data-selected') === 'true') return true;
+                                if (
+                                    cur.getAttribute('aria-selected') === 'true' ||
+                                    cur.getAttribute('aria-pressed') === 'true' ||
+                                    cur.getAttribute('aria-checked') === 'true' ||
+                                    cur.getAttribute('data-active') === 'true' ||
+                                    cur.getAttribute('data-selected') === 'true' ||
+                                    cur.getAttribute('data-state') === 'active'
+                                ) {
+                                    return true;
+                                }
                             }
                             var cls = (typeof cur.className === 'string' ? cur.className : '').toLowerCase();
-                            if (/\b(active|selected|current)\b/.test(cls) || /bg-red|bg-\[#e50914\]|border-red/.test(cls)) return true;
+                            if (/\b(active|selected|current|btn-active)\b/.test(cls) || /bg-red|bg-primary|bg-\[#e50914\]|bg-\[#ff253a\]|border-red/.test(cls)) return true;
                             var cs = window.getComputedStyle(cur);
                             if (hasRedAccentBackground(cs)) return true;
                             cur = cur.parentElement;
@@ -1155,14 +1169,14 @@ object Canal2Automation {
                         for (var i = 0; i < nodes.length; i++) {
                             var n = nodes[i];
                             if (isDisabledEl(n.el)) continue;
-                            if (/^(dublado|legendado|original|voltar|← voltar|reportar|fechar|tentar novamente|copiar)$/i.test(n.lower)) continue;
+                            if (/^(dublado|legendado|original|voltar|← voltar|reportar|fechar|tentar novamente|copiar|trocar servidor|mudar servidor|outros servidores)$/i.test(n.lower)) continue;
 
                             var priority = 99;
-                            if (/servidor\s*principal|\bprincipal\b|player\s*1\b|servidor\s*1\b/.test(n.lower)) {
+                            if (/servidor\s*principal|\bprincipal\b|player\s*1\b|servidor\s*1\b|\bsuperflix\b|\bfhd\b|\bhd\b/.test(n.lower)) {
                                 priority = 1;
-                            } else if (/servidor\s*alternativo|\balternativo\b|servidor\s*2\b|player\s*2\b|\bbackup\b|secund[aá]rio/.test(n.lower)) {
+                            } else if (/servidor\s*alternativo|\balternativo\b|servidor\s*2\b|player\s*2\b|\bbackup\b|secund[aá]rio|servidor\s*3\b|player\s*3\b/.test(n.lower)) {
                                 priority = 2;
-                            } else if (/(servidor|player|streamtape|filemoon|mixdrop|dood|vidhide|embed|op[cç][aã]o\s*\d)/.test(n.lower)) {
+                            } else if (/(servidor|player|streamtape|filemoon|mixdrop|dood|vidhide|embed|warez|stream|op[cç][aã]o\s*\d)/.test(n.lower)) {
                                 priority = 3;
                             }
                             if (priority < 99) {
@@ -1178,7 +1192,7 @@ object Canal2Automation {
 
                     function findBackButton(nodes) {
                         for (var i = 0; i < nodes.length; i++) {
-                            if (/^(voltar|← voltar|trocar servidor|servidores)$/i.test(nodes[i].lower) || /\bvoltar\b/.test(nodes[i].lower)) {
+                            if (/^(voltar|← voltar|trocar servidor|mudar servidor|outros servidores|servidores)$/i.test(nodes[i].lower) || /\bvoltar\b|trocar\s+servidor/i.test(nodes[i].lower)) {
                                 return nodes[i].el;
                             }
                         }
@@ -1186,13 +1200,18 @@ object Canal2Automation {
                     }
 
                     function hasTurnstileGate() {
-                        var cfBox = document.querySelector('.cf-turnstile, .cf-turnstile-placeholder, .captcha-shell, #tsRetry, #tsError, .captcha-retry, iframe[src*="challenges.cloudflare.com"]');
+                        var cfBox = document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, .cf-turnstile-placeholder, .captcha-shell, #tsRetry, #tsError, .captcha-retry, #challenge-running, #challenge-stage');
                         if (cfBox && isVisibleEl(cfBox)) {
                             return true;
                         }
-                        var txt = (document.body && document.body.innerText) || '';
-                        if (/valida[cç][aã]o\s+segura|confirme\s+que\s+voc[eê]\s+[eé]\s+humano|pessoa\s+de\s+verdade|aguardando\s+verifica[cç][aã]o|n[aã]o\s+foi\s+poss[ií]vel\s+carregar\s+a\s+verifica[cç][aã]o|verifica[cç][aã]o\s+expirada|n[aã]o\s+deu\s+pra\s+confirmar/i.test(txt)) {
+                        if (window._cf_chl_opt && !hasDirectPlayerMounted()) {
                             return true;
+                        }
+                        var txt = (document.body && document.body.innerText) || '';
+                        if (/valida[cç][aã]o\s+segura|confirme\s+que\s+voc[eê]\s+[eé]\s+humano|pessoa\s+de\s+verdade|aguardando\s+verifica[cç][aã]o|n[aã]o\s+foi\s+poss[ií]vel\s+carregar\s+a\s+verifica[cç][aã]o|verifica[cç][aã]o\s+expirada|n[aã]o\s+deu\s+pra\s+confirmar|just\s+a\s+moment|verificando(\.\.\.|…|\s+seu|\s+navegador)/i.test(txt)) {
+                            if (!hasDirectPlayerMounted() && findServerCandidates(getClickableNodes()).length === 0) {
+                                return true;
+                            }
                         }
                         var cfInput = document.querySelector('input[name="cf-turnstile-response"]');
                         if (cfInput && !hasDirectPlayerMounted() && findServerCandidates(getClickableNodes()).length === 0) {
@@ -1327,16 +1346,28 @@ object Canal2Automation {
 
                     function triggerExtractorCenterPlayIfNeeded() {
                         if (!isExtractorMode() || hasCapturedStreamNative()) return;
-                        if (centerTapAttempts >= 3) return;
+                        if (centerTapAttempts >= 5) return;
                         var mountedForMs = Date.now() - playerMountedAt;
-                        if (mountedForMs < 1200) return;
-                        if (lastCenterTapAt > 0 && (Date.now() - lastCenterTapAt) < 1800) return;
+                        if (mountedForMs < 1100) return;
+                        if (lastCenterTapAt > 0 && (Date.now() - lastCenterTapAt) < 1600) return;
                         lastCenterTapAt = Date.now();
                         centerTapAttempts += 1;
+                        var nx = 0.5;
+                        var ny = 0.5;
                         try {
+                            var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+                            var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+                            var targetEl = document.querySelector('video') || document.querySelector('iframe:not([src*="cloudflare"]):not([src*="turnstile"])');
+                            if (targetEl && vw > 10 && vh > 10) {
+                                var tr = targetEl.getBoundingClientRect();
+                                if (tr && tr.width > 60 && tr.height > 60) {
+                                    nx = Math.max(0.05, Math.min(0.95, (tr.left + tr.width * 0.5) / vw));
+                                    ny = Math.max(0.05, Math.min(0.95, (tr.top + tr.height * 0.5) / vh));
+                                }
+                            }
                             window.LoveFlixCanal2Bridge &&
                                 typeof window.LoveFlixCanal2Bridge.nativeTapAt === 'function' &&
-                                window.LoveFlixCanal2Bridge.nativeTapAt(0.5, 0.5);
+                                window.LoveFlixCanal2Bridge.nativeTapAt(nx, ny);
                         } catch (e) {}
                     }
 
@@ -1392,10 +1423,13 @@ object Canal2Automation {
                             return;
                         }
 
-                        // 2. If Turnstile widget stalls > 2.2s, silently tap its checkbox area behind WebView
+                        // 2. If Turnstile widget stalls > 2.0s, silently tap its checkbox area behind WebView
                         var elapsed = now - turnstileFirstSeenAt;
-                        if (elapsed >= 2200 && turnstileTapCount < 2 && (now - turnstileLastActionAt) >= 2400) {
-                            var widgetEl = document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, .cf-turnstile-placeholder');
+                        if (elapsed >= 2000 && turnstileTapCount < 3 && (now - turnstileLastActionAt) >= 2200) {
+                            var tsIframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+                            var widgetEl = (tsIframe && isVisibleEl(tsIframe))
+                                ? tsIframe
+                                : document.querySelector('.cf-turnstile, .cf-turnstile-placeholder, #challenge-stage');
                             if (widgetEl && isVisibleEl(widgetEl)) {
                                 try {
                                     var wr = widgetEl.getBoundingClientRect();
@@ -1406,7 +1440,11 @@ object Canal2Automation {
                                         typeof window.LoveFlixCanal2Bridge.nativeTapAt === 'function') {
                                         turnstileLastActionAt = now;
                                         turnstileTapCount += 1;
-                                        var tapX = wr.left + Math.min(34, Math.max(18, wr.width * 0.14));
+                                        // Turnstile widget is fixed 300px wide and often centered inside a wider .cf-turnstile wrapper
+                                        var effectiveLeft = (widgetEl.tagName === 'IFRAME' || wr.width <= 320)
+                                            ? wr.left
+                                            : wr.left + Math.max(0, (wr.width - 300) * 0.5);
+                                        var tapX = effectiveLeft + 28;
                                         var tapY = wr.top + wr.height * 0.5;
                                         window.LoveFlixCanal2Bridge.nativeTapAt(
                                             Math.max(0.02, Math.min(0.98, tapX / vw)),
@@ -1417,11 +1455,11 @@ object Canal2Automation {
                             }
                         }
 
-                        // 3. After ~10.5s stalled, try one clean reload; after retries fail, switch channel cleanly
-                        if (elapsed >= 10500 && (now - turnstileLastActionAt) >= 1500) {
+                        // 3. After ~12s stalled, try clean reloads; after retries fail, notify unavailable cleanly
+                        if (elapsed >= 12000 && (now - turnstileLastActionAt) >= 1800) {
                             turnstileLastActionAt = now;
                             var reloads = bumpTurnstileReloadCount();
-                            if (reloads <= 2) {
+                            if (reloads <= 3) {
                                 location.reload();
                             } else {
                                 notifyUnavailable();
@@ -1477,7 +1515,7 @@ object Canal2Automation {
                             triggerExtractorCenterPlayIfNeeded();
 
                             var mountedElapsed = Date.now() - playerMountedAt;
-                            if (activeServerKey && !serverSwitchAttempted && mountedElapsed >= 8500) {
+                            if (activeServerKey && !serverSwitchAttempted && mountedElapsed >= 11000) {
                                 var backBtn = findBackButton(nodes);
                                 if (backBtn) {
                                     serverSwitchAttempted = true;
@@ -1492,7 +1530,7 @@ object Canal2Automation {
                                 }
                             }
 
-                            if (!window.__LF_INTRO_PLAYING && mountedElapsed >= 14000) {
+                            if (!window.__LF_INTRO_PLAYING && mountedElapsed >= 20000) {
                                 notifyUnavailable();
                             }
                             return;
@@ -1511,7 +1549,7 @@ object Canal2Automation {
                                 }
                             }
 
-                            var failedToMountAnyPlayer = (!iframeMounted || servers.length > 0) && (elapsed > 5500);
+                            var failedToMountAnyPlayer = (!iframeMounted || servers.length > 0) && (elapsed > 7500);
                             if (hasPlayerErrorBanner() || window.__lfSubframeError || failedToMountAnyPlayer) {
                                 addTriedServer(activeServerKey);
                                 activeServerKey = null;
@@ -1577,7 +1615,7 @@ object Canal2Automation {
                                 reportVideoAlive();
                             } else {
                                 triggerExtractorCenterPlayIfNeeded();
-                                if (!window.__LF_INTRO_PLAYING && (Date.now() - playerMountedAt) >= 14000) {
+                                if (!window.__LF_INTRO_PLAYING && (Date.now() - playerMountedAt) >= 20000) {
                                     notifyUnavailable();
                                 }
                             }

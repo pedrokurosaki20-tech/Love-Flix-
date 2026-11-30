@@ -147,6 +147,8 @@ export const SessaoFlixPage: React.FC = () => {
   const [activeRoomChannels, setActiveRoomChannels] = useState<Array<1 | 2 | 3> | null>(null);
   const [activeIsCinemaExclusive, setActiveIsCinemaExclusive] = useState(false);
   const [iframeLoading, setIframeLoading] = useState(true);
+  const [nativeChannelFailed, setNativeChannelFailed] = useState(false);
+  const [nativeRetryNonce, setNativeRetryNonce] = useState(0);
   const [isParticipantsOpen, setIsParticipantsOpen] = useState(false);
   const [isStageFullscreen, setIsStageFullscreen] = useState(false);
   const [roomIframeFillZoom, setRoomIframeFillZoom] = useState(false);
@@ -945,13 +947,23 @@ export const SessaoFlixPage: React.FC = () => {
     resolvingRoomImdb,
   ]);
 
-  // Auto-switch away if current channel turns out to be unavailable
+  // Auto-switch away if current channel turns out to be unavailable (never fall back from Canal 2/3 into Canal 1)
   useEffect(() => {
     if (!isConnected || !syncedMedia || activeRoomChannels === null || activeRoomChannels.length === 0) {
       return;
     }
     if (!activeRoomChannels.includes(currentChannel)) {
-      void handleSwitchRoomChannel(activeRoomChannels[0]);
+      if (currentChannel === 1) {
+        void handleSwitchRoomChannel(activeRoomChannels[0]);
+      } else {
+        const nextExternal = activeRoomChannels.find((c) => c === 2 || c === 3);
+        if (nextExternal) {
+          void handleSwitchRoomChannel(nextExternal);
+        } else {
+          setNativeChannelFailed(true);
+          setIframeLoading(false);
+        }
+      }
     }
   }, [isConnected, syncedMedia, activeRoomChannels, currentChannel, handleSwitchRoomChannel]);
 
@@ -995,12 +1007,15 @@ export const SessaoFlixPage: React.FC = () => {
           activeRoomChannels && activeRoomChannels.length > 0
             ? activeRoomChannels
             : ([] as Array<1 | 2 | 3>);
-        const nextChannel = pool.find((c) => c !== currentChannel);
+        const nextChannel = pool.find((c) => c !== currentChannel && (currentChannel === 1 || c !== 1));
         setActiveRoomChannels((prev) =>
           prev ? prev.filter((c) => c !== currentChannel) : prev
         );
         if (nextChannel) {
           void handleSwitchRoomChannel(nextChannel);
+        } else if (currentChannel !== 1) {
+          setNativeChannelFailed(true);
+          setIframeLoading(false);
         }
         return;
       }
@@ -1282,11 +1297,13 @@ export const SessaoFlixPage: React.FC = () => {
   ]);
 
   useEffect(() => {
+    setNativeChannelFailed(false);
     setIframeLoading(true);
-  }, [streamSrc]);
+  }, [streamSrc, syncedMedia?.tmdbId, syncedMedia?.season, syncedMedia?.episode, currentChannel, nativeRetryNonce]);
 
   useEffect(() => {
     if (!syncedMedia || !iframeLoading || resolvingRoomImdb) return;
+    if (useNativeRoomExtractor && !nativeCapturedStream) return;
     const t = setTimeout(() => {
       setIframeLoading(false);
     }, 15000);
@@ -1298,11 +1315,14 @@ export const SessaoFlixPage: React.FC = () => {
     currentChannel,
     iframeLoading,
     resolvingRoomImdb,
+    useNativeRoomExtractor,
+    nativeCapturedStream,
   ]);
 
   // Native Android Extractor Bridge (Canal 2 & Canal 3) inside Sessão Flix
   useEffect(() => {
     setNativeCapturedStream(null);
+    setNativeChannelFailed(false);
     nativeRoomTargetUrlRef.current = null;
     nativeWaitIntroSessionRef.current = null;
 
@@ -1327,9 +1347,23 @@ export const SessaoFlixPage: React.FC = () => {
     const controller = new AbortController();
     let cancelled = false;
 
+    const failExternalRoomChannel = () => {
+      if (cancelled) return;
+      const avail = activeRoomChannelsRef.current;
+      const pool = avail && avail.length > 0 ? avail : ([] as Array<1 | 2 | 3>);
+      const nextChannel = pool.find((c) => c !== activeChannel && c !== 1);
+      setActiveRoomChannels((prev) => (prev ? prev.filter((c) => c !== activeChannel) : prev));
+      if (nextChannel) {
+        void handleSwitchRoomChannelRef.current(nextChannel);
+      } else {
+        setNativeChannelFailed(true);
+        setIframeLoading(false);
+      }
+    };
+
     const launchRoomNativeChannel = (targetUrl: string) => {
       if (cancelled || !targetUrl) {
-        if (!cancelled) setIframeLoading(false);
+        if (!cancelled) failExternalRoomChannel();
         return;
       }
       nativeRoomCanal2ActiveRef.current = true;
@@ -1360,7 +1394,7 @@ export const SessaoFlixPage: React.FC = () => {
     setIframeLoading(true);
 
     const prefetchedUrl =
-      roomChannelUrlsRef.current?.key === roomUrlKey
+      nativeRetryNonce === 0 && roomChannelUrlsRef.current?.key === roomUrlKey
         ? roomChannelUrlsRef.current.urls[activeChannel]
         : undefined;
 
@@ -1379,33 +1413,15 @@ export const SessaoFlixPage: React.FC = () => {
       })
         .then((res) => {
           if (cancelled) return;
-          if (!res.available) {
-            const avail = activeRoomChannelsRef.current;
-            const pool = avail && avail.length > 0 ? avail : ([1, 2, 3] as Array<1 | 2 | 3>);
-            const nextChannel = pool.find((c) => c !== activeChannel);
-            setActiveRoomChannels((prev) => (prev ? prev.filter((c) => c !== activeChannel) : prev));
-            if (nextChannel) {
-              void handleSwitchRoomChannelRef.current(nextChannel);
-            } else {
-              setActiveRoomChannels([]);
-            }
-            return;
-          }
-
-          if (res.resolvedChannel !== activeChannel) {
-            void handleSwitchRoomChannelRef.current(res.resolvedChannel);
-            return;
-          }
-
-          if (!res.url) {
-            setIframeLoading(false);
+          if (!res.available || res.resolvedChannel !== activeChannel || !res.url) {
+            failExternalRoomChannel();
             return;
           }
 
           launchRoomNativeChannel(res.url);
         })
         .catch(() => {
-          if (!cancelled) setIframeLoading(false);
+          if (!cancelled) failExternalRoomChannel();
         });
     }
 
@@ -1431,6 +1447,7 @@ export const SessaoFlixPage: React.FC = () => {
     effectiveRoomImdb,
     resolvingRoomImdb,
     preferredAudio,
+    nativeRetryNonce,
   ]);
 
   useEffect(() => {
@@ -1517,15 +1534,22 @@ export const SessaoFlixPage: React.FC = () => {
       const pool =
         activeRoomChannels && activeRoomChannels.length > 0
           ? activeRoomChannels
-          : ([1, 2, 3] as Array<1 | 2 | 3>);
-      const nextChannel = pool.find((c) => c !== currentChannel);
+          : ([] as Array<1 | 2 | 3>);
+      const nextChannel = pool.find((c) => c !== currentChannel && (currentChannel === 1 || c !== 1));
       setActiveRoomChannels((prev) => (prev ? prev.filter((c) => c !== currentChannel) : prev));
       if (nextChannel) {
         void handleSwitchRoomChannel(nextChannel);
       } else {
-        setActiveRoomChannels([]);
+        setNativeChannelFailed(true);
+        setIframeLoading(false);
       }
     };
+
+    const extractionWatchdog = !nativeCapturedStream
+      ? setTimeout(() => {
+          onNativeUnavailable();
+        }, 40000)
+      : null;
 
     const onNativeNoVideoMessage = (ev: MessageEvent) => {
       const d = ev.data;
@@ -1543,6 +1567,7 @@ export const SessaoFlixPage: React.FC = () => {
     window.addEventListener('loveflix:canal2-unavailable', onNativeUnavailable);
 
     return () => {
+      if (extractionWatchdog) clearTimeout(extractionWatchdog);
       window.removeEventListener('message', onNativeNoVideoMessage);
       window.removeEventListener('loveflix:native-stream-ready', onNativeStreamReady);
       window.removeEventListener('loveflix:canal2-video-alive', onVideoAlive);
@@ -1556,6 +1581,7 @@ export const SessaoFlixPage: React.FC = () => {
     useNativeRoomExtractor,
     syncedMedia,
     currentChannel,
+    nativeCapturedStream,
     preferredAudio,
     activeRoomChannels,
     isStageFullscreen,
@@ -1713,6 +1739,46 @@ export const SessaoFlixPage: React.FC = () => {
                     </p>
                   </div>
                 </div>
+              ) : nativeChannelFailed ? (
+                <div className="flex h-full w-full items-center justify-center bg-[#080808] p-4 text-center">
+                  <div className="max-w-md rounded-2xl border border-white/10 bg-[#121212] p-5 space-y-3">
+                    <p className="text-sm font-bold text-white">
+                      Canal {currentChannel} indisponível no momento
+                    </p>
+                    <p className="text-xs leading-relaxed text-[#A1A1A1]">
+                      Não foi possível iniciar a transmissão pelo Canal {currentChannel} neste título. Você pode tentar novamente ou trocar de canal.
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNativeChannelFailed(false);
+                          setNativeCapturedStream(null);
+                          setIframeLoading(true);
+                          setNativeRetryNonce((n) => n + 1);
+                        }}
+                        className="px-4 py-2 rounded-xl bg-[#E50914] hover:bg-[#FF253A] text-xs font-bold text-white transition-colors cursor-pointer"
+                      >
+                        Tentar Canal {currentChannel}
+                      </button>
+                      {(activeRoomChannels || [])
+                        .filter((ch) => ch !== currentChannel)
+                        .map((ch) => (
+                          <button
+                            key={ch}
+                            type="button"
+                            onClick={() => {
+                              setNativeChannelFailed(false);
+                              void handleSwitchRoomChannel(ch);
+                            }}
+                            className="px-3.5 py-2 rounded-xl bg-[#1C1C1C] hover:bg-white/15 border border-white/15 text-xs font-bold text-white transition-colors cursor-pointer"
+                          >
+                            Ir para Canal {ch}
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+                </div>
               ) : noRoomChannelsAvailable ? (
                 <div className="flex h-full w-full items-center justify-center bg-[#080808] p-4 text-center">
                   <div className="max-w-md rounded-2xl border border-white/10 bg-[#121212] p-5">
@@ -1775,7 +1841,8 @@ export const SessaoFlixPage: React.FC = () => {
                       </button>
                     </div>
                   )}
-                  {(resolvingRoomImdb || iframeLoading) && !effectiveIsPlayingIntro && (
+                  {!effectiveIsPlayingIntro &&
+                    (resolvingRoomImdb || iframeLoading || !shouldMountIframe || !streamSrc) && (
                     <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/90">
                       <Loader2 className="h-8 w-8 animate-spin text-[#E50914]" />
                     </div>

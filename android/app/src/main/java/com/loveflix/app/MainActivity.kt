@@ -85,6 +85,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var canal2StreamSessionId: String? = null
     private var canal2TargetUrl: String? = null
+    @Volatile
+    private var canal2LastEmbedUrl: String? = null
     private var canal2LastBoundsJson = "{}"
     private var canal2DocStartScript: ScriptHandler? = null
     @Volatile
@@ -448,9 +450,36 @@ class MainActivity : AppCompatActivity() {
                 if (canal2Active && canal2ExtractorMode && !sid.isNullOrBlank() && !nativeStreamProxy.hasCapturedStream(sid)) {
                     val lower = url.lowercase(Locale.ROOT)
                     val pathLower = request.url?.path?.lowercase(Locale.ROOT) ?: ""
+                    val hostLower = request.url?.host?.lowercase(Locale.ROOT) ?: ""
                     val rawHeaders = request.requestHeaders ?: emptyMap()
-                    val headers = if (rawHeaders.keys.none { it.equals("referer", true) } && !canal2TargetUrl.isNullOrBlank()) {
-                        rawHeaders.toMutableMap().apply { put("Referer", canal2TargetUrl!!) }
+                    val secFetchDest = rawHeaders.entries
+                        .firstOrNull { it.key.equals("sec-fetch-dest", true) }
+                        ?.value
+                        ?.lowercase(Locale.ROOT)
+                        ?: ""
+                    if (
+                        !request.isForMainFrame &&
+                        hostLower.isNotBlank() &&
+                        !hostLower.contains("cloudflare") &&
+                        !hostLower.contains("turnstile") &&
+                        !hostLower.contains("hcaptcha") &&
+                        !hostLower.contains("recaptcha") &&
+                        !hostLower.contains("love-flix.vercel.app") &&
+                        (
+                            secFetchDest == "iframe" ||
+                                pathLower.endsWith(".html") ||
+                                pathLower.endsWith(".htm") ||
+                                pathLower.contains("/embed/") ||
+                                pathLower.contains("/player/") ||
+                                pathLower.contains("/e/") ||
+                                pathLower.contains("/v/")
+                        )
+                    ) {
+                        canal2LastEmbedUrl = url
+                    }
+                    val embedFallbackRef = canal2LastEmbedUrl ?: canal2TargetUrl
+                    val headers = if (rawHeaders.keys.none { it.equals("referer", true) } && !embedFallbackRef.isNullOrBlank()) {
+                        rawHeaders.toMutableMap().apply { put("Referer", embedFallbackRef) }
                     } else {
                         rawHeaders
                     }
@@ -459,8 +488,8 @@ class MainActivity : AppCompatActivity() {
                         streamProbeExecutor.execute {
                             nativeStreamProxy.registerSubtitle(sid, url, null, null, headers, cookie)
                         }
-                    } else if (!isIgnoredStaticAssetPath(pathLower) && isPotentialNativeStreamUrl(lower, pathLower)) {
-                        probeCandidateAsync(sid, url, headers, null)
+                    } else if (isPotentialNativeStreamUrl(lower, pathLower) && (!isIgnoredStaticAssetPath(pathLower) || hasDisguisedStreamKeyword(lower))) {
+                        probeCandidateAsync(sid, url, headers, null, embedFallbackRef)
                     }
                 }
                 return super.shouldInterceptRequest(view, request)
@@ -569,7 +598,14 @@ class MainActivity : AppCompatActivity() {
                 canal2AudioPref,
                 canal2IntroPlaying
             )
-            val explicitOrigins = mutableSetOf("https://love-flix.vercel.app")
+            val explicitOrigins = mutableSetOf(
+                "https://love-flix.vercel.app",
+                "https://*.superflixapi.boats",
+                "https://*.superflixapi.asia",
+                "https://*.superflixapi.app",
+                "https://*.streambetter.xyz",
+                "https://*.streambetter.lol"
+            )
             if (!targetUrl.isNullOrBlank()) {
                 try {
                     val uri = Uri.parse(targetUrl)
@@ -667,6 +703,15 @@ class MainActivity : AppCompatActivity() {
         binding.canal2Container.passThroughTouches = true
         binding.canal2FloatingControls.visibility = View.GONE
         binding.webView.bringToFront()
+        if (binding.fullscreenContainer.visibility == View.VISIBLE) {
+            binding.fullscreenContainer.bringToFront()
+        }
+        if (binding.splashOverlay.visibility == View.VISIBLE) {
+            binding.splashOverlay.bringToFront()
+        }
+        if (binding.offlineOverlay.visibility == View.VISIBLE) {
+            binding.offlineOverlay.bringToFront()
+        }
     }
 
     private fun stopExtractorWebViewOnly() {
@@ -674,6 +719,7 @@ class MainActivity : AppCompatActivity() {
         canal2ExtractorMode = false
         canal2UiMode = ExtractorUiMode.HIDDEN
         canal2TargetUrl = null
+        canal2LastEmbedUrl = null
         canal2DocStartScript?.remove()
         canal2DocStartScript = null
         canal2WrapperHtml = null
@@ -727,6 +773,14 @@ class MainActivity : AppCompatActivity() {
             pathLower.endsWith("ads.txt")
     }
 
+    private fun hasDisguisedStreamKeyword(lower: String): Boolean {
+        return lower.contains("m3u8") ||
+            lower.contains("/hls") ||
+            lower.contains("playlist") ||
+            lower.contains("manifest") ||
+            lower.contains("master")
+    }
+
     private fun isPotentialNativeStreamUrl(lower: String, pathLower: String): Boolean {
         return lower.contains(".m3u8") ||
             lower.contains(".mp4") ||
@@ -734,7 +788,8 @@ class MainActivity : AppCompatActivity() {
             lower.contains(".mkv") ||
             lower.contains("mime=application/vnd.apple.mpegurl") ||
             pathLower.endsWith(".txt") ||
-            lower.contains("/hls/") ||
+            lower.contains("/hls") ||
+            lower.contains("/stream/") ||
             lower.contains("playlist") ||
             lower.contains("manifest") ||
             pathLower.contains("master")
@@ -744,7 +799,8 @@ class MainActivity : AppCompatActivity() {
         sid: String,
         url: String,
         headers: Map<String, String>,
-        hintKind: String?
+        hintKind: String?,
+        embedReferer: String? = null
     ) {
         val cookie = try {
             CookieManager.getInstance().getCookie(url)
@@ -752,7 +808,14 @@ class MainActivity : AppCompatActivity() {
             null
         }
         streamProbeExecutor.execute {
-            val result = nativeStreamProxy.probeAndRegisterCandidate(sid, url, headers, cookie, hintKind)
+            val result = nativeStreamProxy.probeAndRegisterCandidate(
+                sid,
+                url,
+                headers,
+                cookie,
+                hintKind,
+                embedReferer
+            )
                 ?: return@execute
             runOnUiThread {
                 if (!canal2Active || canal2StreamSessionId != result.sessionId) {
@@ -821,6 +884,7 @@ class MainActivity : AppCompatActivity() {
                 canal2ExtractorMode = true
                 canal2UiMode = ExtractorUiMode.HIDDEN
                 canal2TargetUrl = url
+                canal2LastEmbedUrl = null
                 canal2AudioPref = if (audioPref == "original") "original" else "pt"
                 canal2IntroPlaying = introPlaying
                 canal2WrapperHtml = null
@@ -943,7 +1007,8 @@ class MainActivity : AppCompatActivity() {
             if (!ua.isNullOrBlank()) {
                 headers["User-Agent"] = ua
             }
-            probeCandidateAsync(sid, url, headers, kindHint.ifBlank { null })
+            val embedRef = if (effectiveRef.isNotBlank()) effectiveRef else canal2LastEmbedUrl
+            probeCandidateAsync(sid, url, headers, kindHint.ifBlank { null }, embedRef)
         }
 
         @JavascriptInterface

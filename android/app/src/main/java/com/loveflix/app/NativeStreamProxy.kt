@@ -146,7 +146,8 @@ class NativeStreamProxy {
         candidateUrl: String,
         headers: Map<String, String>,
         cookieHeader: String?,
-        hintKind: String?
+        hintKind: String?,
+        embedReferer: String? = null
     ): CaptureResult? {
         val session = activeSession ?: return null
         if (session.sessionId != sid) return null
@@ -156,49 +157,260 @@ class NativeStreamProxy {
 
         val attemptNum = session.probeAttempts.compute(candidateUrl) { _, cur ->
             val next = (cur ?: 0) + 1
-            if (next > 2) cur else next
+            if (next > 3) cur else next
         } ?: 99
-        val hasRichHeaders = headers.keys.any {
+        val hasRichHeaders = !embedReferer.isNullOrBlank() || headers.keys.any {
             it.equals("referer", true) || it.equals("origin", true)
         }
-        if (attemptNum > 2 || (attemptNum == 2 && !hasRichHeaders)) {
+        if (attemptNum > 3 || (attemptNum > 1 && !hasRichHeaders)) {
             return null
         }
 
         val cleanHeaders = sanitizeHeaders(headers, session.userAgent)
         val mergedCookie = resolveCookieHeader(candidateUrl, cookieHeader)
+        val headerStrategies = buildProbeHeaderStrategies(cleanHeaders, candidateUrl, embedReferer)
         val lower = candidateUrl.lowercase(Locale.ROOT)
         val expectHls = hintKind == "hls" || lower.contains(".m3u8") || lower.contains("m3u8")
         val expectMp4 = hintKind == "mp4" || lower.contains(".mp4") || lower.contains(".webm") || lower.contains(".mkv")
 
         return try {
             if (expectHls || !expectMp4) {
-                probeHlsCandidate(session, sid, candidateUrl, cleanHeaders, mergedCookie)
-                    ?: if (!expectHls) probeDirectMediaCandidate(session, sid, candidateUrl, cleanHeaders, mergedCookie) else null
+                probeHlsCandidate(session, sid, candidateUrl, headerStrategies, mergedCookie)
+                    ?: if (!expectHls) probeDirectMediaCandidate(session, sid, candidateUrl, headerStrategies, mergedCookie) else null
             } else {
-                probeDirectMediaCandidate(session, sid, candidateUrl, cleanHeaders, mergedCookie)
+                probeDirectMediaCandidate(session, sid, candidateUrl, headerStrategies, mergedCookie)
             }
         } catch (_: Exception) {
             null
         }
     }
 
+    private fun originOfUrl(rawUrl: String?): String? {
+        if (rawUrl.isNullOrBlank()) return null
+        return try {
+            val u = Uri.parse(rawUrl)
+            val scheme = u.scheme?.lowercase(Locale.ROOT)
+            val host = u.host?.lowercase(Locale.ROOT)
+            if (!scheme.isNullOrBlank() && !host.isNullOrBlank()) "$scheme://$host" else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildProbeHeaderStrategies(
+        baseHeaders: Map<String, String>,
+        candidateUrl: String,
+        embedReferer: String?
+    ): List<Map<String, String>> {
+        val strategies = ArrayList<Map<String, String>>(4)
+        val seenKeys = HashSet<String>()
+
+        fun addVariant(map: Map<String, String>) {
+            val ref = map.entries.firstOrNull { it.key.equals("referer", true) }?.value ?: ""
+            val org = map.entries.firstOrNull { it.key.equals("origin", true) }?.value ?: ""
+            val sig = "$ref|$org"
+            if (seenKeys.add(sig)) {
+                strategies.add(map)
+            }
+        }
+
+        addVariant(baseHeaders)
+
+        if (!embedReferer.isNullOrBlank() && isSafeExternalHttpUrl(embedReferer)) {
+            val embedHeaders = LinkedHashMap(baseHeaders)
+            embedHeaders["Referer"] = embedReferer
+            originOfUrl(embedReferer)?.let { embedHeaders["Origin"] = it }
+            addVariant(embedHeaders)
+        }
+
+        originOfUrl(candidateUrl)?.let { candOrigin ->
+            val selfHeaders = LinkedHashMap(baseHeaders)
+            selfHeaders["Referer"] = "$candOrigin/"
+            selfHeaders["Origin"] = candOrigin
+            addVariant(selfHeaders)
+        }
+
+        val cleanNoRef = LinkedHashMap<String, String>()
+        for ((k, v) in baseHeaders) {
+            if (!k.equals("referer", true) && !k.equals("origin", true)) {
+                cleanNoRef[k] = v
+            }
+        }
+        addVariant(cleanNoRef)
+
+        return strategies
+    }
+
+    private fun findFirstVideoVariantUrl(masterText: String, masterUrl: String): String? {
+        val lines = masterText.split(Regex("\\r?\\n"))
+        var takeNext = false
+        for (raw in lines) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            if (trimmed.startsWith("#")) {
+                takeNext = trimmed.startsWith("#EXT-X-STREAM-INF:") && !isAudioOnlyStreamInf(trimmed)
+                continue
+            }
+            if (takeNext) {
+                return resolveUrl(masterUrl, trimmed)
+            }
+        }
+        return null
+    }
+
     private fun probeHlsCandidate(
         session: SessionState,
         sid: String,
         candidateUrl: String,
-        headers: Map<String, String>,
+        headerStrategies: List<Map<String, String>>,
         cookieHeader: String
     ): CaptureResult? {
-        val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = null, timeoutMs = 8000)
-        try {
-            val status = conn.responseCode
-            if (status !in 200..299) return null
-            val contentType = (conn.contentType ?: "").lowercase(Locale.ROOT)
+        for ((idx, headers) in headerStrategies.withIndex()) {
+            val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = null, timeoutMs = 8000)
+            try {
+                val status = conn.responseCode
+                if (status == 401 || status == 403) {
+                    if (idx < headerStrategies.lastIndex) continue
+                    return null
+                }
+                if (status !in 200..299) return null
+                val contentType = (conn.contentType ?: "").lowercase(Locale.ROOT)
 
-            if (contentType.startsWith("video/")) {
-                val len = parseTotalLength(conn)
-                if (len in 1L..2_499_999L) return null
+                if (contentType.startsWith("video/")) {
+                    val len = parseTotalLength(conn)
+                    if (len in 1L..2_499_999L) return null
+                    return commitCapture(
+                        session = session,
+                        sid = sid,
+                        url = conn.url?.toString() ?: candidateUrl,
+                        kind = "mp4",
+                        headers = headers,
+                        cookieHeader = cookieHeader,
+                        prefetchedManifest = null,
+                        bumperStripped = false
+                    )
+                }
+
+                val isExplicitHlsUrl = candidateUrl.lowercase(Locale.ROOT).contains(".m3u8")
+                if (
+                    !isExplicitHlsUrl &&
+                    (contentType.startsWith("image/") ||
+                        contentType.startsWith("font/") ||
+                        contentType.startsWith("audio/") ||
+                        contentType.contains("text/css") ||
+                        contentType.contains("javascript") ||
+                        contentType.contains("text/html"))
+                ) {
+                    return null
+                }
+
+                val bytes = readBoundedBytes(conn.inputStream, 2 * 1024 * 1024) ?: return null
+                val text = bytes.toString(Charsets.UTF_8)
+                if (!text.trimStart().startsWith("#EXTM3U")) return null
+
+                val resolvedUrl = conn.url?.toString() ?: candidateUrl
+                var strippedBumper = false
+                var finalManifestText = text
+                val isMaster = text.contains("#EXT-X-STREAM-INF")
+                if (isMaster) {
+                    if (!hasAnyVideoVariant(text)) {
+                        return null
+                    }
+                    val firstVariantUrl = findFirstVideoVariantUrl(text, resolvedUrl)
+                    if (!firstVariantUrl.isNullOrBlank() && isSafeExternalHttpUrl(firstVariantUrl)) {
+                        val variantConn = openUpstreamConnection(
+                            firstVariantUrl,
+                            headers,
+                            resolveCookieHeader(firstVariantUrl, cookieHeader),
+                            rangeHeader = null,
+                            timeoutMs = 7000
+                        )
+                        try {
+                            val vStatus = variantConn.responseCode
+                            if (vStatus == 401 || vStatus == 403) {
+                                if (idx < headerStrategies.lastIndex) continue
+                                return null
+                            }
+                            if (vStatus !in 200..299) return null
+                            val vBytes = readBoundedBytes(variantConn.inputStream, 2 * 1024 * 1024) ?: return null
+                            val vText = vBytes.toString(Charsets.UTF_8)
+                            if (!vText.trimStart().startsWith("#EXTM3U")) return null
+                            if (!vText.contains("#EXT-X-STREAM-INF")) {
+                                val vIsVod = vText.contains("#EXT-X-ENDLIST")
+                                val vAnalysis = analyzeMediaPlaylist(vText)
+                                if (vIsVod && vAnalysis.totalDurationSec in 0.1..44.9) {
+                                    // Master points to a short ad/selo bumper clip
+                                    return null
+                                }
+                                if (vAnalysis.bumperTrimmedText != null) {
+                                    strippedBumper = true
+                                }
+                            }
+                        } finally {
+                            variantConn.disconnect()
+                        }
+                    }
+                } else {
+                    if (looksLikeAudioOnlyMediaPlaylist(resolvedUrl, text)) {
+                        return null
+                    }
+                    val isVod = text.contains("#EXT-X-ENDLIST")
+                    val analysis = analyzeMediaPlaylist(text)
+                    if (isVod && analysis.totalDurationSec in 0.1..44.9) {
+                        // Too short VOD: likely an ad, bumper, or selo pre-roll clip
+                        return null
+                    }
+                    if (analysis.bumperTrimmedText != null) {
+                        finalManifestText = analysis.bumperTrimmedText
+                        strippedBumper = true
+                    }
+                }
+
+                return commitCapture(
+                    session = session,
+                    sid = sid,
+                    url = resolvedUrl,
+                    kind = "hls",
+                    headers = headers,
+                    cookieHeader = cookieHeader,
+                    prefetchedManifest = finalManifestText,
+                    bumperStripped = strippedBumper
+                )
+            } finally {
+                conn.disconnect()
+            }
+        }
+        return null
+    }
+
+    private fun probeDirectMediaCandidate(
+        session: SessionState,
+        sid: String,
+        candidateUrl: String,
+        headerStrategies: List<Map<String, String>>,
+        cookieHeader: String
+    ): CaptureResult? {
+        for ((idx, headers) in headerStrategies.withIndex()) {
+            val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = "bytes=0-1", timeoutMs = 8000)
+            try {
+                val status = conn.responseCode
+                if (status == 401 || status == 403) {
+                    if (idx < headerStrategies.lastIndex) continue
+                    return null
+                }
+                if (status !in 200..299) return null
+                val contentType = (conn.contentType ?: "").lowercase(Locale.ROOT)
+                val isVideo = contentType.startsWith("video/") ||
+                    (contentType.contains("application/octet-stream") &&
+                        (candidateUrl.lowercase(Locale.ROOT).contains(".mp4") || candidateUrl.lowercase(Locale.ROOT).contains(".webm")))
+                if (!isVideo) return null
+
+                val totalBytes = parseTotalLength(conn)
+                if (totalBytes in 1L..2_499_999L) {
+                    // Too small (< 2.5 MB): likely an intro/ad/selo clip
+                    return null
+                }
+
                 return commitCapture(
                     session = session,
                     sid = sid,
@@ -209,100 +421,11 @@ class NativeStreamProxy {
                     prefetchedManifest = null,
                     bumperStripped = false
                 )
+            } finally {
+                conn.disconnect()
             }
-
-            val isExplicitHlsUrl = candidateUrl.lowercase(Locale.ROOT).contains(".m3u8")
-            if (
-                !isExplicitHlsUrl &&
-                (contentType.startsWith("image/") ||
-                    contentType.startsWith("font/") ||
-                    contentType.startsWith("audio/") ||
-                    contentType.contains("text/css") ||
-                    contentType.contains("javascript") ||
-                    contentType.contains("text/html"))
-            ) {
-                return null
-            }
-
-            val bytes = readBoundedBytes(conn.inputStream, 2 * 1024 * 1024) ?: return null
-            val text = bytes.toString(Charsets.UTF_8)
-            if (!text.trimStart().startsWith("#EXTM3U")) return null
-
-            val resolvedUrl = conn.url?.toString() ?: candidateUrl
-            var strippedBumper = false
-            var finalManifestText = text
-            val isMaster = text.contains("#EXT-X-STREAM-INF")
-            if (isMaster) {
-                if (!hasAnyVideoVariant(text)) {
-                    return null
-                }
-            } else {
-                if (looksLikeAudioOnlyMediaPlaylist(resolvedUrl, text)) {
-                    return null
-                }
-                val isVod = text.contains("#EXT-X-ENDLIST")
-                val analysis = analyzeMediaPlaylist(text)
-                if (isVod && analysis.totalDurationSec in 0.1..44.9) {
-                    // Too short VOD: likely an ad, bumper, or selo pre-roll clip
-                    return null
-                }
-                if (analysis.bumperTrimmedText != null) {
-                    finalManifestText = analysis.bumperTrimmedText
-                    strippedBumper = true
-                }
-            }
-
-            return commitCapture(
-                session = session,
-                sid = sid,
-                url = resolvedUrl,
-                kind = "hls",
-                headers = headers,
-                cookieHeader = cookieHeader,
-                prefetchedManifest = finalManifestText,
-                bumperStripped = strippedBumper
-            )
-        } finally {
-            conn.disconnect()
         }
-    }
-
-    private fun probeDirectMediaCandidate(
-        session: SessionState,
-        sid: String,
-        candidateUrl: String,
-        headers: Map<String, String>,
-        cookieHeader: String
-    ): CaptureResult? {
-        val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = "bytes=0-1", timeoutMs = 8000)
-        try {
-            val status = conn.responseCode
-            if (status !in 200..299) return null
-            val contentType = (conn.contentType ?: "").lowercase(Locale.ROOT)
-            val isVideo = contentType.startsWith("video/") ||
-                (contentType.contains("application/octet-stream") &&
-                    (candidateUrl.lowercase(Locale.ROOT).contains(".mp4") || candidateUrl.lowercase(Locale.ROOT).contains(".webm")))
-            if (!isVideo) return null
-
-            val totalBytes = parseTotalLength(conn)
-            if (totalBytes in 1L..2_499_999L) {
-                // Too small (< 2.5 MB): likely an intro/ad/selo clip
-                return null
-            }
-
-            return commitCapture(
-                session = session,
-                sid = sid,
-                url = conn.url?.toString() ?: candidateUrl,
-                kind = "mp4",
-                headers = headers,
-                cookieHeader = cookieHeader,
-                prefetchedManifest = null,
-                bumperStripped = false
-            )
-        } finally {
-            conn.disconnect()
-        }
+        return null
     }
 
     private fun commitCapture(
@@ -462,7 +585,15 @@ class NativeStreamProxy {
                 if (bytes == null) return errorResponse(502, "Empty manifest")
                 val text = bytes.toString(Charsets.UTF_8)
                 if (text.trimStart().startsWith("#EXTM3U")) {
-                    val rewrittenText = rewriteManifest(text, conn.url?.toString() ?: targetUrl, session)
+                    var manifestBody = text
+                    if (!text.contains("#EXT-X-STREAM-INF") && text.contains("#EXT-X-ENDLIST")) {
+                        val subAnalysis = analyzeMediaPlaylist(text)
+                        if (subAnalysis.bumperTrimmedText != null) {
+                            manifestBody = subAnalysis.bumperTrimmedText
+                            session.bumperStripped = true
+                        }
+                    }
+                    val rewrittenText = rewriteManifest(manifestBody, conn.url?.toString() ?: targetUrl, session)
                     val outBytes = rewrittenText.toByteArray(Charsets.UTF_8)
                     val respHeaders = corsHeaders().apply {
                         put("Cache-Control", "no-store")
@@ -821,9 +952,14 @@ class NativeStreamProxy {
         }
 
         // Ignore obvious static binary assets, images, fonts, and individual media segments.
-        // Note: if JS confirmed #EXTM3U content (hintKind == "hls"), allow obfuscated .txt/.css/.js/.html playlist URLs.
-        if (hintKind == "hls") {
-            if (HLS_CONFIRMED_IGNORED_EXTENSIONS.any { path.endsWith(it) }) {
+        // Note: if JS confirmed #EXTM3U content (hintKind == "hls") or URL carries explicit manifest keywords, allow disguised extensions.
+        val hasDisguisedKeyword = lower.contains("m3u8") ||
+            lower.contains("/hls") ||
+            lower.contains("playlist") ||
+            lower.contains("manifest") ||
+            lower.contains("master")
+        if (hintKind == "hls" || hasDisguisedKeyword) {
+            if (HLS_CONFIRMED_IGNORED_EXTENSIONS.any { path.endsWith(it) } && !hasDisguisedKeyword) {
                 return false
             }
         } else if (NON_STREAM_EXTENSIONS.any { path.endsWith(it) }) {
@@ -842,7 +978,8 @@ class NativeStreamProxy {
             path.contains(".mkv") ||
             path.contains(".txt") ||
             lower.contains("m3u8") ||
-            lower.contains("/hls/") ||
+            lower.contains("/hls") ||
+            lower.contains("/stream/") ||
             lower.contains("playlist") ||
             lower.contains("manifest") ||
             lower.contains("master") ||
