@@ -26,6 +26,8 @@ interface MovieEvaluationCacheEntry {
 
 let cachedCinemaState: CinemaFilterState | null = null;
 let inFlightCinemaCheck: Promise<CinemaFilterState> | null = null;
+const cinemaOnlyCache = new Map<string, { isCinemaOnly: boolean; expiresAt: number }>();
+const inFlightCinemaOnlySingle = new Map<string, Promise<boolean>>();
 const movieEvaluationCache = new Map<string, MovieEvaluationCacheEntry>();
 const inFlightEvaluations = new Map<string, Promise<MovieEvaluationCacheEntry>>();
 
@@ -178,18 +180,49 @@ export async function getCinemaFilterState(): Promise<CinemaFilterState> {
 export async function isMovieCinemaOnly(tmdbId: string | number): Promise<boolean> {
   const id = String(tmdbId).trim();
   if (!/^\d+$/.test(id)) return false;
-  const cached = movieEvaluationCache.get(id);
-  if (cached && cached.expiresAt > Date.now()) return cached.isCinemaOnly;
-  const state = await getCinemaFilterState();
-  if (state.cinemaOnlyIds.has(id)) return true;
-  try {
-    const result = await evaluateTmdbMovieDigitalRelease(id);
-    if (result.isCinemaOnly) state.cinemaOnlyIds.add(id);
-    return result.isCinemaOnly;
-  } catch {
-    // Do not claim a title is cinema-only solely because TMDb is temporarily unreachable.
-    return false;
+
+  const evalCached = movieEvaluationCache.get(id);
+  if (evalCached && evalCached.expiresAt > Date.now()) return evalCached.isCinemaOnly;
+
+  const singleCached = cinemaOnlyCache.get(id);
+  if (singleCached && singleCached.expiresAt > Date.now()) return singleCached.isCinemaOnly;
+
+  if (
+    cachedCinemaState &&
+    Date.now() - cachedCinemaState.lastUpdated < CACHE_TTL_MS &&
+    cachedCinemaState.cinemaOnlyIds.has(id)
+  ) {
+    return true;
   }
+
+  const inflight = inFlightCinemaOnlySingle.get(id);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<boolean> => {
+    try {
+      const result = await evaluateTmdbMovieDigitalRelease(id);
+      if (cinemaOnlyCache.size > 1500) {
+        const oldest = cinemaOnlyCache.keys().next().value;
+        if (oldest) cinemaOnlyCache.delete(oldest);
+      }
+      cinemaOnlyCache.set(id, {
+        isCinemaOnly: result.isCinemaOnly,
+        expiresAt: Date.now() + 10 * 60 * 1000,
+      });
+      if (result.isCinemaOnly && cachedCinemaState) {
+        cachedCinemaState.cinemaOnlyIds.add(id);
+      }
+      return result.isCinemaOnly;
+    } catch {
+      // Do not claim a title is cinema-only solely because TMDb is temporarily unreachable.
+      return false;
+    } finally {
+      inFlightCinemaOnlySingle.delete(id);
+    }
+  })();
+
+  inFlightCinemaOnlySingle.set(id, task);
+  return task;
 }
 
 /**

@@ -291,22 +291,35 @@ export async function getCinemaOnlyIds(): Promise<Set<string>> {
   }
 }
 
+const singleCinemaStatusCache = new Map<string, { value: boolean; expiresAt: number }>();
+
 export async function isCinemaOnlyMovie(tmdbId: string | number): Promise<boolean> {
   const idStr = String(tmdbId).trim();
   if (!idStr || !/^\d+$/.test(idStr)) return false;
 
-  const ids = await getCinemaOnlyIds();
-  if (ids.has(idStr)) return true;
+  if (cachedCinemaOnlyIds && cinemaOnlyExpiresAt > Date.now() && cachedCinemaOnlyIds.has(idStr)) {
+    return true;
+  }
 
-  // Verify single movie in real-time with backend
+  const cachedSingle = singleCinemaStatusCache.get(idStr);
+  if (cachedSingle && cachedSingle.expiresAt > Date.now()) {
+    return cachedSingle.value;
+  }
+
+  // Verify single movie directly with backend without waiting on bulk cinema-filter list
   try {
     const res = await fetch(`/api/supercdn/cinema-status?tmdbId=${idStr}`);
     if (res.ok) {
       const data = (await res.json()) as { ok?: boolean; isCinemaOnly?: boolean };
-      if (data.isCinemaOnly) {
-        ids.add(idStr);
-        return true;
+      const value = Boolean(data.isCinemaOnly);
+      singleCinemaStatusCache.set(idStr, {
+        value,
+        expiresAt: Date.now() + 5 * 60 * 1000,
+      });
+      if (value && cachedCinemaOnlyIds) {
+        cachedCinemaOnlyIds.add(idStr);
       }
+      return value;
     }
   } catch {
     // ignore
@@ -732,6 +745,7 @@ export const tmdbService = {
         if (!res.ok) throw new Error('Availability check failed');
         const data = (await res.json()) as {
           ok?: boolean;
+          transient?: boolean;
           availableChannels?: Array<1 | 2 | 3>;
           recommendedChannel?: 1 | 2 | 3 | null;
           channelUrls?: { 2?: string; 3?: string };
@@ -747,7 +761,7 @@ export const tmdbService = {
               : availableChannels[0] ?? null,
           channelUrls: data.channelUrls,
         };
-        if (data.ok !== false) {
+        if (data.ok !== false && data.transient !== true) {
           clientCache.set(url, {
             data: result,
             expiresAt: Date.now() + 2 * 60 * 1000,

@@ -43,6 +43,7 @@ export interface ChannelAvailabilityReport {
     2?: string;
     3?: string;
   };
+  transient?: boolean;
 }
 
 interface ResolvedProviderOption {
@@ -57,6 +58,7 @@ interface TitleProvidersMap {
   slot1Dublado: ResolvedProviderOption | null;
   slot1Original: ResolvedProviderOption | null;
   slot1Fallback: ResolvedProviderOption | null;
+  slot1AlternateFallback: ResolvedProviderOption | null;
   slot2Url: string;
   slot3Url: string;
   hasExplicitSuperFlix: boolean;
@@ -156,8 +158,14 @@ function isStreamBetterProvider(host: string): boolean {
 
 let cachedSuperCdnCookie: { cookie: string; expiresAt: number } | null = null;
 let inFlightCookieFetch: Promise<string> | null = null;
+let superCdnHostDownUntil = 0;
+const SUPERCDN_HOST_COOLDOWN_MS = 3 * 60 * 1000;
+const SUPERCDN_PROBE_TIMEOUT_MS = 2200;
 
 async function getSuperCdnCookie(): Promise<string> {
+  if (superCdnHostDownUntil > Date.now()) {
+    return '';
+  }
   if (cachedSuperCdnCookie && cachedSuperCdnCookie.expiresAt > Date.now()) {
     return cachedSuperCdnCookie.cookie;
   }
@@ -173,7 +181,7 @@ async function getSuperCdnCookie(): Promise<string> {
           'User-Agent': BROWSER_USER_AGENT,
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         },
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(SUPERCDN_PROBE_TIMEOUT_MS),
       });
       const cookie = extractCookieHeader(res.headers);
       if (cookie) {
@@ -184,7 +192,7 @@ async function getSuperCdnCookie(): Promise<string> {
         return cookie;
       }
     } catch {
-      // ignore
+      superCdnHostDownUntil = Date.now() + SUPERCDN_HOST_COOLDOWN_MS;
     }
     return '';
   })();
@@ -227,9 +235,9 @@ async function resolveAllTitleProviders(params: {
         ? `${SUPERCDN_BASE_URL}/movie/${imdb}`
         : `${SUPERCDN_BASE_URL}/tvshow/${imdb}/${season}/${episode}`;
 
-    if (hasValidImdb) {
+    if (hasValidImdb && superCdnHostDownUntil <= Date.now()) {
       const pageController = new AbortController();
-      const pageTimeout = setTimeout(() => pageController.abort(), 6500);
+      const pageTimeout = setTimeout(() => pageController.abort(), SUPERCDN_PROBE_TIMEOUT_MS);
 
       try {
         const cachedCookie =
@@ -271,8 +279,10 @@ async function resolveAllTitleProviders(params: {
         const respCookies = extractCookieHeader(pageRes.headers);
         cookieHeader = respCookies || activeCookie;
         html = pageRes.ok ? await pageRes.text() : '';
+        superCdnHostDownUntil = 0;
       } catch {
         pageOk = false;
+        superCdnHostDownUntil = Date.now() + SUPERCDN_HOST_COOLDOWN_MS;
       } finally {
         clearTimeout(pageTimeout);
       }
@@ -436,6 +446,7 @@ async function resolveAllTitleProviders(params: {
     const slot1Dublado = nativeOptions.find((o) => o.isDublado) || null;
     const slot1Original = nativeOptions.find((o) => !o.isDublado) || null;
     let slot1Fallback: ResolvedProviderOption | null = null;
+    let slot1AlternateFallback: ResolvedProviderOption | null = null;
     if (!slot1Dublado && !slot1Original) {
       if (type === 'movie' && (hasValidImdb || tmdbId)) {
         const movieRef = hasValidImdb ? imdb : tmdbId;
@@ -446,6 +457,15 @@ async function resolveAllTitleProviders(params: {
           host: 'vaiquecol.com',
           isDublado: true,
         };
+        if (hasValidImdb && tmdbId && tmdbId !== imdb) {
+          slot1AlternateFallback = {
+            videoId: 'fallback-vaiquecol-alt',
+            url: `https://vaiquecol.com/embed2/${tmdbId}`,
+            captionUrl: null,
+            host: 'vaiquecol.com',
+            isDublado: true,
+          };
+        }
       } else if (type === 'tvshow' && (tmdbId || hasValidImdb)) {
         const seriesRef = tmdbId || imdb;
         slot1Fallback = {
@@ -455,6 +475,15 @@ async function resolveAllTitleProviders(params: {
           host: 'vaiquecol.com',
           isDublado: true,
         };
+        if (tmdbId && hasValidImdb && imdb !== tmdbId) {
+          slot1AlternateFallback = {
+            videoId: 'fallback-vaiquecol-alt',
+            url: `https://vaiquecol.com/embed2/${imdb}-${season}-${episode}`,
+            captionUrl: null,
+            host: 'vaiquecol.com',
+            isDublado: true,
+          };
+        }
       }
     }
 
@@ -496,6 +525,7 @@ async function resolveAllTitleProviders(params: {
       slot1Dublado,
       slot1Original,
       slot1Fallback,
+      slot1AlternateFallback,
       slot2Url,
       slot3Url,
       hasExplicitSuperFlix: Boolean(superFlixOption),
@@ -693,191 +723,209 @@ export async function resolveSuperCdnChannel(params: {
     const parsedHost = parsedUrl ? parsedUrl.hostname.toLowerCase() : '';
 
     if (parsedUrl && (parsedHost.includes('vaiquecol') || parsedHost.includes('plenoflu'))) {
-      const embedOrigin = parsedUrl.origin;
-      let embedRes: Response | null = null;
-      let deterministicUnavailable = false;
+      const candidateEmbedUrls = [resolvedStreamUrl];
+      if (
+        slot1.videoId === 'fallback-vaiquecol' &&
+        providers.slot1AlternateFallback?.url &&
+        providers.slot1AlternateFallback.url !== resolvedStreamUrl
+      ) {
+        candidateEmbedUrls.push(providers.slot1AlternateFallback.url);
+      }
 
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          embedRes = await fetch(resolvedStreamUrl, {
-            method: 'GET',
-            headers: {
-              Referer: `${SUPERCDN_BASE_URL}/`,
-              'User-Agent': BROWSER_USER_AGENT,
-              Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            },
-            signal: AbortSignal.timeout(4800),
-          });
-          if (embedRes.ok || embedRes.status === 404 || embedRes.status === 410) {
+      let lastDeterministicUnavailable = false;
+      for (const candidateEmbedUrl of candidateEmbedUrls) {
+        const candidateParsed = new URL(candidateEmbedUrl);
+        const embedOrigin = candidateParsed.origin;
+        let embedRes: Response | null = null;
+        let deterministicUnavailable = false;
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            embedRes = await fetch(candidateEmbedUrl, {
+              method: 'GET',
+              headers: {
+                Referer: `${SUPERCDN_BASE_URL}/`,
+                'User-Agent': BROWSER_USER_AGENT,
+                Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              },
+              signal: AbortSignal.timeout(4800),
+            });
+            if (embedRes.ok || embedRes.status === 404 || embedRes.status === 410) {
+              break;
+            }
+            if (attempt === 0 && (embedRes.status >= 500 || embedRes.status === 429)) {
+              await new Promise((r) => setTimeout(r, 180));
+              continue;
+            }
             break;
-          }
-          if (attempt === 0 && (embedRes.status >= 500 || embedRes.status === 429)) {
-            await new Promise((r) => setTimeout(r, 180));
-            continue;
-          }
-          break;
-        } catch {
-          embedRes = null;
-          if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 180));
+          } catch {
+            embedRes = null;
+            if (attempt === 0) {
+              await new Promise((r) => setTimeout(r, 180));
+            }
           }
         }
-      }
 
-      if (embedRes && (embedRes.status === 404 || embedRes.status === 410)) {
-        deterministicUnavailable = true;
-      }
-
-      if (embedRes && embedRes.ok && embedRes.status === 200) {
-        const embedCookies = extractCookieHeader(embedRes.headers);
-        const embedHtml = await embedRes.text();
-
-        const isUnavailableEmbedHtml =
-          embedHtml.includes('404 Not Found') ||
-          embedHtml.includes('The requested URL was not found on this server') ||
-          embedHtml.includes('ErrorDocument to handle the request') ||
-          embedHtml.includes('Acesso proibido') ||
-          /<title>\s*Desculpas\s*<\/title>/i.test(embedHtml) ||
-          /o\s+v[ií]deo\s+que\s+voc[eê]\s+procura\s+n[aã]o\s+est[aá]\s+dispon[ií]vel/i.test(
-            embedHtml
-          );
-
-        if (isUnavailableEmbedHtml) {
+        if (embedRes && (embedRes.status === 404 || embedRes.status === 410)) {
           deterministicUnavailable = true;
-        } else {
-          const unpacked = unpackDeanEdwards(embedHtml);
-          const fpHashMatch =
-            unpacked.match(/FirePlayer\(\s*["']([a-f0-9]{32})["']/i) ||
-            embedHtml.match(/FirePlayer\(\s*["']([a-f0-9]{32})["']/i) ||
-            embedHtml.match(/\|([a-f0-9]{32})\|/i);
+        }
 
-          const fireHash = fpHashMatch?.[1] || '';
+        if (embedRes && embedRes.ok && embedRes.status === 200) {
+          const embedCookies = extractCookieHeader(embedRes.headers);
+          const embedHtml = await embedRes.text();
 
-          const subtitleTracks: SubtitleTrackItem[] = [];
-          if (unpacked) {
-            const tracksSection = unpacked.match(/"tracks"\s*:\s*(\[[\s\S]*?\])/);
-            if (tracksSection?.[1]) {
-              try {
-                const parsedTracks = JSON.parse(tracksSection[1]) as Array<{
-                  file?: string;
-                  label?: string;
-                  language?: string;
-                }>;
-                const prioritized = parsedTracks
-                  .filter((tr) => Boolean(tr?.file))
-                  .map((tr) => {
-                    const meta = `${tr.language || ''} ${tr.label || ''}`.toLowerCase();
-                    const isPt =
-                      meta.includes('por') ||
-                      meta.includes('pt') ||
-                      meta.includes('portug') ||
-                      meta.includes('brasil');
-                    const isEn = meta.includes('eng') || meta.includes('english');
-                    const isEs =
-                      meta.includes('spa') || meta.includes('spanish') || meta.includes('espan');
-                    return { tr, isPt, isEn, isEs };
-                  })
-                  .filter((item) => item.isPt || item.isEn || item.isEs)
-                  .sort((a, b) => Number(b.isPt) - Number(a.isPt));
+          const isUnavailableEmbedHtml =
+            embedHtml.includes('404 Not Found') ||
+            embedHtml.includes('The requested URL was not found on this server') ||
+            embedHtml.includes('ErrorDocument to handle the request') ||
+            embedHtml.includes('Acesso proibido') ||
+            /<title>\s*Desculpas\s*<\/title>/i.test(embedHtml) ||
+            /o\s+v[ií]deo\s+que\s+voc[eê]\s+procura\s+n[aã]o\s+est[aá]\s+dispon[ií]vel/i.test(
+              embedHtml
+            );
 
-                for (const { tr, isPt, isEn } of prioritized) {
-                  if (!tr.file) continue;
-                  const absSub = new URL(tr.file, resolvedStreamUrl).toString();
-                  subtitleTracks.push({
-                    label: isPt ? 'Português' : isEn ? 'Inglês' : tr.label || 'Espanhol',
-                    lang: isPt ? 'pt' : isEn ? 'en' : 'es',
-                    src: buildHlsProxyPath(absSub, embedOrigin, 'subtitle'),
-                    isDefault: false,
-                  });
-                }
-              } catch {
-                // ignore malformed tracks
-              }
-            }
-          }
-
-          if (!fireHash) {
+          if (isUnavailableEmbedHtml) {
             deterministicUnavailable = true;
           } else {
-            for (let vAttempt = 0; vAttempt < 2; vAttempt++) {
-              try {
-                const videoApiRes = await fetch(
-                  `${embedOrigin}/player/index.php?data=${fireHash}&do=getVideo`,
-                  {
-                    method: 'POST',
-                    headers: {
-                      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                      Referer: resolvedStreamUrl,
-                      Origin: embedOrigin,
-                      'X-Requested-With': 'XMLHttpRequest',
-                      'User-Agent': BROWSER_USER_AGENT,
-                      ...(embedCookies ? { Cookie: embedCookies } : {}),
-                    },
-                    body: new URLSearchParams({
-                      hash: fireHash,
-                      r: `${SUPERCDN_BASE_URL}/`,
-                    }).toString(),
-                    signal: AbortSignal.timeout(5500),
+            const unpacked = unpackDeanEdwards(embedHtml);
+            const fpHashMatch =
+              unpacked.match(/FirePlayer\(\s*["']([a-f0-9]{32})["']/i) ||
+              embedHtml.match(/FirePlayer\(\s*["']([a-f0-9]{32})["']/i) ||
+              embedHtml.match(/\|([a-f0-9]{32})\|/i);
+
+            const fireHash = fpHashMatch?.[1] || '';
+
+            const subtitleTracks: SubtitleTrackItem[] = [];
+            if (unpacked) {
+              const tracksSection = unpacked.match(/"tracks"\s*:\s*(\[[\s\S]*?\])/);
+              if (tracksSection?.[1]) {
+                try {
+                  const parsedTracks = JSON.parse(tracksSection[1]) as Array<{
+                    file?: string;
+                    label?: string;
+                    language?: string;
+                  }>;
+                  const prioritized = parsedTracks
+                    .filter((tr) => Boolean(tr?.file))
+                    .map((tr) => {
+                      const meta = `${tr.language || ''} ${tr.label || ''}`.toLowerCase();
+                      const isPt =
+                        meta.includes('por') ||
+                        meta.includes('pt') ||
+                        meta.includes('portug') ||
+                        meta.includes('brasil');
+                      const isEn = meta.includes('eng') || meta.includes('english');
+                      const isEs =
+                        meta.includes('spa') || meta.includes('spanish') || meta.includes('espan');
+                      return { tr, isPt, isEn, isEs };
+                    })
+                    .filter((item) => item.isPt || item.isEn || item.isEs)
+                    .sort((a, b) => Number(b.isPt) - Number(a.isPt));
+
+                  for (const { tr, isPt, isEn } of prioritized) {
+                    if (!tr.file) continue;
+                    const absSub = new URL(tr.file, candidateEmbedUrl).toString();
+                    subtitleTracks.push({
+                      label: isPt ? 'Português' : isEn ? 'Inglês' : tr.label || 'Espanhol',
+                      lang: isPt ? 'pt' : isEn ? 'en' : 'es',
+                      src: buildHlsProxyPath(absSub, embedOrigin, 'subtitle'),
+                      isDefault: false,
+                    });
                   }
-                );
+                } catch {
+                  // ignore malformed tracks
+                }
+              }
+            }
 
-                if (videoApiRes.ok) {
-                  const rawVideoBody = await videoApiRes.text();
-                  let videoJson: {
-                    videoSource?: string;
-                    securedLink?: string;
-                    videoImage?: string;
-                  } | null = null;
-                  try {
-                    videoJson = JSON.parse(rawVideoBody);
-                  } catch {
-                    videoJson = null;
-                  }
+            if (!fireHash) {
+              deterministicUnavailable = true;
+            } else {
+              for (let vAttempt = 0; vAttempt < 2; vAttempt++) {
+                try {
+                  const videoApiRes = await fetch(
+                    `${embedOrigin}/player/index.php?data=${fireHash}&do=getVideo`,
+                    {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                        Referer: candidateEmbedUrl,
+                        Origin: embedOrigin,
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'User-Agent': BROWSER_USER_AGENT,
+                        ...(embedCookies ? { Cookie: embedCookies } : {}),
+                      },
+                      body: new URLSearchParams({
+                        hash: fireHash,
+                        r: `${SUPERCDN_BASE_URL}/`,
+                      }).toString(),
+                      signal: AbortSignal.timeout(5500),
+                    }
+                  );
 
-                  const masterHlsUrl = (videoJson?.videoSource || videoJson?.securedLink || '').trim();
-                  if (masterHlsUrl && /^https?:\/\//i.test(masterHlsUrl)) {
-                    const proxiedMasterPath = buildHlsProxyPath(
-                      masterHlsUrl,
-                      embedOrigin,
-                      'manifest',
-                      audioPref
-                    );
-                    const playerHtml = renderDirectVideoHtml(proxiedMasterPath, subtitleTracks, null);
-                    const entry: SuperCdnResolvedEntry = {
-                      kind: 'html',
-                      available: true,
-                      resolvedChannel: 1,
-                      html: playerHtml,
-                      masterHlsUrl,
-                      embedOrigin,
-                      subtitleTracks,
-                      expiresAt: Date.now() + SUPERCDN_CACHE_TTL_MS,
-                    };
-                    superCdnStreamCache.set(cacheKey, entry);
-
-                    if (warmOnly) {
-                      await warmInitialHlsStream(masterHlsUrl, embedOrigin, true, audioPref);
-                    } else {
-                      void warmInitialHlsStream(masterHlsUrl, embedOrigin, false, audioPref);
+                  if (videoApiRes.ok) {
+                    const rawVideoBody = await videoApiRes.text();
+                    let videoJson: {
+                      videoSource?: string;
+                      securedLink?: string;
+                      videoImage?: string;
+                    } | null = null;
+                    try {
+                      videoJson = JSON.parse(rawVideoBody);
+                    } catch {
+                      videoJson = null;
                     }
 
-                    return entry;
+                    const masterHlsUrl = (videoJson?.videoSource || videoJson?.securedLink || '').trim();
+                    if (masterHlsUrl && /^https?:\/\//i.test(masterHlsUrl)) {
+                      const proxiedMasterPath = buildHlsProxyPath(
+                        masterHlsUrl,
+                        embedOrigin,
+                        'manifest',
+                        audioPref
+                      );
+                      const playerHtml = renderDirectVideoHtml(proxiedMasterPath, subtitleTracks, null);
+                      const entry: SuperCdnResolvedEntry = {
+                        kind: 'html',
+                        available: true,
+                        resolvedChannel: 1,
+                        html: playerHtml,
+                        masterHlsUrl,
+                        embedOrigin,
+                        subtitleTracks,
+                        expiresAt: Date.now() + SUPERCDN_CACHE_TTL_MS,
+                      };
+                      superCdnStreamCache.set(cacheKey, entry);
+
+                      if (warmOnly) {
+                        await warmInitialHlsStream(masterHlsUrl, embedOrigin, true, audioPref);
+                      } else {
+                        void warmInitialHlsStream(masterHlsUrl, embedOrigin, false, audioPref);
+                      }
+
+                      return entry;
+                    }
+                    deterministicUnavailable = true;
+                    break;
                   }
-                  deterministicUnavailable = true;
+                  if (vAttempt === 0 && (videoApiRes.status >= 500 || videoApiRes.status === 429)) {
+                    await new Promise((r) => setTimeout(r, 180));
+                    continue;
+                  }
                   break;
-                }
-                if (vAttempt === 0 && (videoApiRes.status >= 500 || videoApiRes.status === 429)) {
-                  await new Promise((r) => setTimeout(r, 180));
-                  continue;
-                }
-                break;
-              } catch {
-                if (vAttempt === 0) {
-                  await new Promise((r) => setTimeout(r, 180));
+                } catch {
+                  if (vAttempt === 0) {
+                    await new Promise((r) => setTimeout(r, 180));
+                  }
                 }
               }
             }
           }
+        }
+
+        lastDeterministicUnavailable = deterministicUnavailable;
+        if (!deterministicUnavailable) {
+          break;
         }
       }
 
@@ -885,14 +933,14 @@ export async function resolveSuperCdnChannel(params: {
         kind: 'html',
         available: false,
         resolvedChannel: 1,
-        transientError: !deterministicUnavailable,
+        transientError: !lastDeterministicUnavailable,
         html: renderStatusHtml(
           'Canal 1 indisponível para este título',
           'Selecione outro canal disponível no topo do reprodutor para iniciar a transmissão.'
         ),
-        expiresAt: Date.now() + (deterministicUnavailable ? 60 * 1000 : 10 * 1000),
+        expiresAt: Date.now() + (lastDeterministicUnavailable ? 60 * 1000 : 10 * 1000),
       };
-      if (deterministicUnavailable) {
+      if (lastDeterministicUnavailable) {
         superCdnStreamCache.set(cacheKey, deadVaiquecolEntry);
       }
       return deadVaiquecolEntry;
@@ -1057,6 +1105,7 @@ export async function checkTitleChannelAvailability(params: {
     if (ch2Ok && providers.slot2Url) channelUrls[2] = providers.slot2Url;
     if (ch3Ok && providers.slot3Url) channelUrls[3] = providers.slot3Url;
 
+    const hasTransientError = ch1HadTransientError || (!providers.hasExplicitSuperFlix && sfStatus === 'unknown');
     const report: ChannelAvailabilityReport = {
       availableChannels,
       recommendedChannel: availableChannels[0] ?? null,
@@ -1066,6 +1115,7 @@ export async function checkTitleChannelAvailability(params: {
         3: ch3Ok,
       },
       ...(Object.keys(channelUrls).length > 0 ? { channelUrls } : {}),
+      ...(hasTransientError ? { transient: true } : {}),
     };
 
     if (availabilityCache.size > 600) {
@@ -1074,7 +1124,7 @@ export async function checkTitleChannelAvailability(params: {
     }
     availabilityCache.set(key, {
       report,
-      expiresAt: Date.now() + (ch1HadTransientError ? 15 * 1000 : AVAILABILITY_CACHE_TTL_MS),
+      expiresAt: Date.now() + (hasTransientError ? 15 * 1000 : AVAILABILITY_CACHE_TTL_MS),
     });
 
     return report;

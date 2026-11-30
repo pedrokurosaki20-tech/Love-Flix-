@@ -1091,11 +1091,11 @@ export const StreamingPlayerModal: React.FC = () => {
     };
     const onNativeUnavailable = () => handleNativeFailure(false);
 
-    // Watchdog: if native extraction still hasn't produced a stream after 22s, fail cleanly on the chosen channel
+    // Watchdog: allow Turnstile + multi-server switching headroom before failing cleanly on the chosen channel
     const extractionWatchdog = !nativeCapturedStream
       ? setTimeout(() => {
           handleNativeFailure(false);
-        }, 22000)
+        }, 36000)
       : null;
 
     const onNativeNoVideoMessage = (ev: MessageEvent) => {

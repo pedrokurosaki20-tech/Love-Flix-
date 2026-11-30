@@ -340,12 +340,16 @@ export function registerApiRoutes(app: Express): void {
         episode,
       });
 
-      res.setHeader('Cache-Control', 'public, max-age=120, s-maxage=300');
+      res.setHeader(
+        'Cache-Control',
+        report.transient ? 'no-store' : 'public, max-age=120, s-maxage=300'
+      );
       res.status(200).json({
         ok: true,
         ...report,
       });
     } catch {
+      res.setHeader('Cache-Control', 'no-store');
       res.status(200).json({
         ok: false,
         availableChannels: [1, 2, 3],

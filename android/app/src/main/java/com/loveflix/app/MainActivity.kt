@@ -986,8 +986,9 @@ class MainActivity : AppCompatActivity() {
                     canal2IntroPlaying = introPlaying
                     applyCanal2Bounds(boundsJson)
                     val jsFlag = if (introPlaying) "true" else "false"
+                    val jsAudio = JSONObject.quote(safeAudio)
                     binding.canal2WebView.evaluateJavascript(
-                        "window.__lfSetIntroState && window.__lfSetIntroState($jsFlag);",
+                        "(function(){ window.__lfSetAudioPref && window.__lfSetAudioPref($jsAudio); window.__lfSetIntroState && window.__lfSetIntroState($jsFlag); })();",
                         null
                     )
                     return@runOnUiThread

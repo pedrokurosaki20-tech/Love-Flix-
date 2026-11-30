@@ -699,7 +699,15 @@ class NativeStreamProxy {
                 if (bytes == null) return errorResponse(502, "Empty manifest")
                 val text = bytes.toString(Charsets.UTF_8)
                 if (text.trimStart().startsWith("#EXTM3U")) {
-                    val rewrittenText = rewriteManifest(text, conn.url?.toString() ?: targetUrl, session)
+                    var textToRewrite = text
+                    if (!text.contains("#EXT-X-STREAM-INF")) {
+                        val analysis = analyzeMediaPlaylist(text)
+                        if (analysis.bumperTrimmedText != null) {
+                            textToRewrite = analysis.bumperTrimmedText
+                            session.bumperStripped = true
+                        }
+                    }
+                    val rewrittenText = rewriteManifest(textToRewrite, conn.url?.toString() ?: targetUrl, session)
                     val outBytes = rewrittenText.toByteArray(Charsets.UTF_8)
                     val respHeaders = corsHeaders().apply {
                         put("Cache-Control", "no-store")
@@ -881,8 +889,16 @@ class NativeStreamProxy {
                     }
                     if ((session.audioPref == "original" && hasOriginalAudio) || (session.audioPref == "pt" && hasPtAudio)) {
                         val flag = if (preferThis) "YES" else "NO"
-                        updated = updated.replace(Regex("DEFAULT=(YES|NO)", RegexOption.IGNORE_CASE), "DEFAULT=$flag")
-                        updated = updated.replace(Regex("AUTOSELECT=(YES|NO)", RegexOption.IGNORE_CASE), "AUTOSELECT=$flag")
+                        updated = if (Regex("DEFAULT=(YES|NO)", RegexOption.IGNORE_CASE).containsMatchIn(updated)) {
+                            updated.replace(Regex("DEFAULT=(YES|NO)", RegexOption.IGNORE_CASE), "DEFAULT=$flag")
+                        } else {
+                            "$updated,DEFAULT=$flag"
+                        }
+                        updated = if (Regex("AUTOSELECT=(YES|NO)", RegexOption.IGNORE_CASE).containsMatchIn(updated)) {
+                            updated.replace(Regex("AUTOSELECT=(YES|NO)", RegexOption.IGNORE_CASE), "AUTOSELECT=$flag")
+                        } else {
+                            "$updated,AUTOSELECT=$flag"
+                        }
                     }
                 }
 
@@ -970,7 +986,8 @@ class NativeStreamProxy {
                 if (!skippedFirstSection) {
                     if (i == 0 || (l.startsWith("#EXTM3U") || l.startsWith("#EXT-X-VERSION") ||
                                 l.startsWith("#EXT-X-TARGETDURATION") || l.startsWith("#EXT-X-MEDIA-SEQUENCE") ||
-                                l.startsWith("#EXT-X-PLAYLIST-TYPE"))
+                                l.startsWith("#EXT-X-PLAYLIST-TYPE") || l.startsWith("#EXT-X-INDEPENDENT-SEGMENTS") ||
+                                l.startsWith("#EXT-X-ALLOW-CACHE"))
                     ) {
                         sb.append(lines[i]).append('\n')
                     } else if (i == firstDiscontinuityLineIdx) {

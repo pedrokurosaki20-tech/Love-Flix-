@@ -175,7 +175,12 @@ object Canal2Automation {
                         window.__LF_INTRO_PLAYING = !!active;
                     };
                     window.__lfSetAudioPref = function(pref) {
-                        window.__LF_AUDIO_PREF = (pref === 'original') ? 'original' : 'pt';
+                        var nextPref = (pref === 'original') ? 'original' : 'pt';
+                        var changed = window.__LF_AUDIO_PREF !== nextPref;
+                        window.__LF_AUDIO_PREF = nextPref;
+                        if (changed && typeof window.__lfOnAudioPrefChanged === 'function') {
+                            try { window.__lfOnAudioPrefChanged(nextPref); } catch (e) {}
+                        }
                     };
 
                     var SELO_SKIP_SECONDS = 10;
@@ -934,7 +939,11 @@ object Canal2Automation {
                         if (d.type === 'LF_CANAL2_STATE') {
                             window.__LF_INTRO_PLAYING = !!d.introPlaying;
                             if (d.audioPref === 'original' || d.audioPref === 'pt') {
+                                var prefChanged = window.__LF_AUDIO_PREF !== d.audioPref;
                                 window.__LF_AUDIO_PREF = d.audioPref;
+                                if (prefChanged && typeof window.__lfOnAudioPrefChanged === 'function') {
+                                    try { window.__lfOnAudioPrefChanged(d.audioPref); } catch (e) {}
+                                }
                             }
                             enforceIntroMediaState();
                             broadcastStateToIframes();
@@ -1191,12 +1200,41 @@ object Canal2Automation {
                     }
 
                     function findBackButton(nodes) {
-                        for (var i = 0; i < nodes.length; i++) {
-                            if (/^(voltar|← voltar|trocar servidor|mudar servidor|outros servidores|servidores)$/i.test(nodes[i].lower) || /\bvoltar\b|trocar\s+servidor/i.test(nodes[i].lower)) {
-                                return nodes[i].el;
+                        if (nodes && nodes.length) {
+                            for (var i = 0; i < nodes.length; i++) {
+                                if (/^(voltar|← voltar|trocar servidor|mudar servidor|outros servidores|servidores)$/i.test(nodes[i].lower) || /\bvoltar\b|trocar\s+servidor/i.test(nodes[i].lower)) {
+                                    return nodes[i].el;
+                                }
                             }
                         }
+                        // Fallback: cleanBrandingInRoot hides "Voltar" with opacity:0 & pointer-events:none once a player mounts,
+                        // which would make getClickableNodes() skip it. Query directly ignoring opacity/pointer-events.
+                        try {
+                            var rawBtns = document.querySelectorAll('button, a, [role="button"], div, span');
+                            for (var j = 0; j < rawBtns.length; j++) {
+                                var el = rawBtns[j];
+                                var cs = window.getComputedStyle(el);
+                                if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+                                var r = el.getBoundingClientRect();
+                                if (!r || r.width < 12 || r.height < 12) continue;
+                                var txt = normalizeLabelText(el.innerText || el.textContent || '').toLowerCase();
+                                if (!txt || txt.length > 35) continue;
+                                if (/^(voltar|← voltar|trocar servidor|mudar servidor|outros servidores|servidores)$/i.test(txt) || /\bvoltar\b|trocar\s+servidor/i.test(txt)) {
+                                    return el;
+                                }
+                            }
+                        } catch (e) {}
                         return null;
+                    }
+
+                    function triggerBackToServerList(btn) {
+                        if (!btn) return false;
+                        try {
+                            if (btn.style) {
+                                btn.style.setProperty('pointer-events', 'auto', 'important');
+                            }
+                        } catch (e) {}
+                        return triggerNativeTapOrClick(btn, true);
                     }
 
                     function hasTurnstileGate() {
@@ -1270,18 +1308,37 @@ object Canal2Automation {
                     var turnstileFirstSeenAt = 0;
                     var turnstileLastActionAt = 0;
                     var turnstileTapCount = 0;
+                    var turnstileFormSubmitted = false;
                     var challengeVisibleSent = false;
                     var playerMountedAt = 0;
                     var centerTapAttempts = 0;
                     var lastCenterTapAt = 0;
                     var lastPlayerMountSig = '';
-                    var serverSwitchAttempted = false;
+                    var serverSwitchCount = 0;
                     var fallbackReadySent = false;
                     var subframeErrorSent = false;
                     window.__lfPlaybackConfirmed = false;
                     window.__lfSubframeError = false;
 
+                    window.__lfOnAudioPrefChanged = function() {
+                        audioHandled = false;
+                        audioLastClickAt = 0;
+                        audioClickAttempts = 0;
+                        activeServerKey = null;
+                        serverJsBackupAttempted = false;
+                        playerMountedAt = 0;
+                        centerTapAttempts = 0;
+                        serverSwitchCount = 0;
+                        window.__lfPlaybackConfirmed = false;
+                        clearTriedServers();
+                    };
+
                     function trySelectAudio(nodes) {
+                        var serversNow = findServerCandidates(nodes);
+                        if (serversNow.length === 0 && hasDirectPlayerMounted()) {
+                            return false;
+                        }
+
                         var dubNodes = [];
                         var origNodes = [];
                         for (var i = 0; i < nodes.length; i++) {
@@ -1295,9 +1352,7 @@ object Canal2Automation {
                         }
 
                         if (dubNodes.length === 0 && origNodes.length === 0) {
-                            if (findServerCandidates(nodes).length > 0 || hasDirectPlayerMounted()) {
-                                audioHandled = true;
-                            }
+                            // Do not permanently lock audioHandled yet in case Dublado/Legendado tabs mount asynchronously
                             return false;
                         }
 
@@ -1321,6 +1376,7 @@ object Canal2Automation {
                             if ((Date.now() - audioLastClickAt) > 360) {
                                 audioLastClickAt = Date.now();
                                 audioClickAttempts += 1;
+                                clearTriedServers();
                                 triggerNativeTapOrClick(preferredList[0].el, true);
                                 return true;
                             }
@@ -1401,6 +1457,31 @@ object Canal2Automation {
                             serverClickedAt = now;
                         }
 
+                        // 0. If Turnstile token is already populated inside a <form>, auto-submit after short grace
+                        var elapsed = now - turnstileFirstSeenAt;
+                        var cfTokenInput = document.querySelector('input[name="cf-turnstile-response"]');
+                        if (
+                            cfTokenInput &&
+                            cfTokenInput.value &&
+                            cfTokenInput.value.length > 10 &&
+                            !turnstileFormSubmitted &&
+                            elapsed >= 1200
+                        ) {
+                            var parentForm = cfTokenInput.form || (cfTokenInput.closest && cfTokenInput.closest('form'));
+                            if (parentForm) {
+                                turnstileFormSubmitted = true;
+                                turnstileLastActionAt = now;
+                                try {
+                                    if (typeof parentForm.requestSubmit === 'function') {
+                                        parentForm.requestSubmit();
+                                    } else {
+                                        parentForm.submit();
+                                    }
+                                    return;
+                                } catch (e) {}
+                            }
+                        }
+
                         // 1. Check explicit retry button or Turnstile error message and retry automatically
                         var retryBtn = document.querySelector('.captcha-retry.show, #tsRetry');
                         if (!retryBtn) {
@@ -1434,7 +1515,6 @@ object Canal2Automation {
                         }
 
                         // 2. If Turnstile widget stalls > 2.2s, silently tap its checkbox area behind WebView (max 2x, 3.8s apart)
-                        var elapsed = now - turnstileFirstSeenAt;
                         if (elapsed >= 2200 && turnstileTapCount < 2 && (turnstileLastActionAt === 0 || (now - turnstileLastActionAt) >= 3800)) {
                             var tsIframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
                             var widgetEl = (tsIframe && isVisibleEl(tsIframe))
@@ -1489,6 +1569,7 @@ object Canal2Automation {
                             turnstileFirstSeenAt = 0;
                             turnstileLastActionAt = 0;
                             turnstileTapCount = 0;
+                            turnstileFormSubmitted = false;
                             clearTurnstileReloadCount();
                         }
 
@@ -1525,17 +1606,17 @@ object Canal2Automation {
                             triggerExtractorCenterPlayIfNeeded();
 
                             var mountedElapsed = Date.now() - playerMountedAt;
-                            if (activeServerKey && !serverSwitchAttempted && mountedElapsed >= 8500) {
+                            if (activeServerKey && serverSwitchCount < 4 && mountedElapsed >= 6500) {
                                 var backBtn = findBackButton(nodes);
                                 if (backBtn) {
-                                    serverSwitchAttempted = true;
+                                    serverSwitchCount += 1;
                                     addTriedServer(activeServerKey);
                                     activeServerKey = null;
                                     serverJsBackupAttempted = false;
                                     playerMountedAt = 0;
                                     centerTapAttempts = 0;
                                     window.__lfPlaybackConfirmed = false;
-                                    triggerNativeTapOrClick(backBtn, true);
+                                    triggerBackToServerList(backBtn);
                                     return;
                                 }
                             }
@@ -1559,7 +1640,7 @@ object Canal2Automation {
                                 }
                             }
 
-                            var failedToMountAnyPlayer = (!iframeMounted || servers.length > 0) && (elapsed > 7500);
+                            var failedToMountAnyPlayer = (!iframeMounted || servers.length > 0) && (elapsed > 6500);
                             if (hasPlayerErrorBanner() || window.__lfSubframeError || failedToMountAnyPlayer) {
                                 addTriedServer(activeServerKey);
                                 activeServerKey = null;
@@ -1568,8 +1649,9 @@ object Canal2Automation {
                                 centerTapAttempts = 0;
                                 window.__lfSubframeError = false;
                                 var backBtn2 = findBackButton(nodes);
-                                if (backBtn2) {
-                                    triggerNativeTapOrClick(backBtn2, true);
+                                if (backBtn2 && serverSwitchCount < 4) {
+                                    serverSwitchCount += 1;
+                                    triggerBackToServerList(backBtn2);
                                     return;
                                 }
                                 var freshServers = findServerCandidates(nodes);

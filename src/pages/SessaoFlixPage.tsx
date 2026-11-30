@@ -1563,7 +1563,7 @@ export const SessaoFlixPage: React.FC = () => {
     const extractionWatchdog = !nativeCapturedStream
       ? setTimeout(() => {
           handleRoomNativeFailure(false);
-        }, 22000)
+        }, 36000)
       : null;
 
     const onNativeNoVideoMessage = (ev: MessageEvent) => {
