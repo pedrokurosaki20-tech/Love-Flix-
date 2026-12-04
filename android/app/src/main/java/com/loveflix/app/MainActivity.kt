@@ -67,7 +67,7 @@ class MainActivity : AppCompatActivity() {
 
     // Dedicated Native Canal 2 & 3 Extractor / Fallback Player State
     private val nativeStreamProxy = NativeStreamProxy()
-    private val streamProbeExecutor = Executors.newFixedThreadPool(2)
+    private val streamProbeExecutor = Executors.newFixedThreadPool(4)
 
     @Volatile
     private var canal2Active = false
@@ -527,7 +527,9 @@ class MainActivity : AppCompatActivity() {
                     val host = uri.host?.lowercase() ?: return true
                     val isSuperFlix = host.contains("superflix")
                     val isStreamBetter = host.contains("streambetter")
-                    val isCloudflare = host.contains("cloudflare")
+                    val isCloudflare = host.contains("cloudflare") ||
+                        host.contains("turnstile") ||
+                        host.contains("hcaptcha")
                     val isKnownPlayerMirror = host.contains("plenoflu") ||
                         host.contains("vaiquecol") ||
                         host.contains("filemoon") ||
@@ -721,13 +723,23 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val showInteractiveOverlay = !canal2PrewarmOnly &&
+            !canal2IntroPlaying &&
+            (canal2UiMode == ExtractorUiMode.CHALLENGE || canal2UiMode == ExtractorUiMode.FALLBACK_PLAYER)
+
         binding.canal2Container.visibility = View.VISIBLE
-        // canal2Container is positioned behind binding.webView in rootContainer, so alpha = 1.0f
-        // gives Turnstile/players full native visibility while staying 100% invisible to the user.
         binding.canal2Container.alpha = 1f
-        binding.canal2Container.passThroughTouches = true
-        binding.canal2FloatingControls.visibility = View.GONE
-        binding.webView.bringToFront()
+        if (showInteractiveOverlay) {
+            binding.canal2Container.passThroughTouches = false
+            binding.canal2FloatingControls.visibility = if (showFloatingControls) View.VISIBLE else View.GONE
+            binding.canal2Container.bringToFront()
+        } else {
+            // canal2Container stays behind binding.webView at alpha = 1.0f while extracting
+            // or while Love Flix's opening intro plays, keeping 100% hidden until needed.
+            binding.canal2Container.passThroughTouches = true
+            binding.canal2FloatingControls.visibility = View.GONE
+            binding.webView.bringToFront()
+        }
         if (binding.fullscreenContainer.visibility == View.VISIBLE) {
             binding.fullscreenContainer.bringToFront()
         }
@@ -850,7 +862,8 @@ class MainActivity : AppCompatActivity() {
         url: String,
         headers: Map<String, String>,
         hintKind: String?,
-        embedReferer: String? = null
+        embedReferer: String? = null,
+        prefetchedManifestText: String? = null
     ) {
         val cookie = try {
             CookieManager.getInstance().getCookie(url)
@@ -864,7 +877,8 @@ class MainActivity : AppCompatActivity() {
                 headers,
                 cookie,
                 hintKind,
-                embedReferer
+                embedReferer,
+                prefetchedManifestText
             )
                 ?: return@execute
             runOnUiThread {
@@ -1036,13 +1050,25 @@ class MainActivity : AppCompatActivity() {
             introPlaying: Boolean,
             boundsJson: String
         ) {
-            // Never expose a third-party UI or Turnstile challenge; cleanly notify unavailable on the chosen channel
+            if (!Canal2Automation.isAllowedCanal2Url(url)) return
+            val safeChannel = if (channel == 3) 3 else 2
+            val safeAudio = if (audioPref == "original") "original" else "pt"
             runOnUiThread {
-                val wasPrewarmOnly = canal2PrewarmOnly
-                closeCanal2Native()
-                if (!wasPrewarmOnly) {
-                    dispatchEventToMainWebView("loveflix:canal2-unavailable")
-                }
+                nativeStreamProxy.clearSession()
+                canal2StreamSessionId = null
+                canal2Channel = safeChannel
+                canal2Active = true
+                canal2PrewarmOnly = false
+                canal2ExtractorMode = false
+                canal2UiMode = ExtractorUiMode.FALLBACK_PLAYER
+                canal2TargetUrl = url
+                canal2LastEmbedUrl = null
+                canal2AudioPref = safeAudio
+                canal2IntroPlaying = introPlaying
+                canal2WrapperHtml = null
+                refreshCanal2DocumentStartScript(url)
+                applyCanal2Bounds(boundsJson)
+                binding.canal2WebView.loadUrl(url)
             }
         }
 
@@ -1097,6 +1123,9 @@ class MainActivity : AppCompatActivity() {
 
     private inner class Canal2JsBridge {
         @JavascriptInterface
+        fun getChannel(): Int = canal2Channel
+
+        @JavascriptInterface
         fun getAudioPref(): String = canal2AudioPref
 
         @JavascriptInterface
@@ -1106,6 +1135,9 @@ class MainActivity : AppCompatActivity() {
         fun isExtractorMode(): Boolean = canal2ExtractorMode
 
         @JavascriptInterface
+        fun isPrewarmOnly(): Boolean = canal2PrewarmOnly
+
+        @JavascriptInterface
         fun hasCapturedStream(): Boolean = nativeStreamProxy.hasCapturedStream(canal2StreamSessionId)
 
         @JavascriptInterface
@@ -1113,15 +1145,7 @@ class MainActivity : AppCompatActivity() {
             // Document-start script confirmed active inside SuperFlix / StreamBetter frame
         }
 
-        @JavascriptInterface
-        fun onJsStreamCandidate(
-            url: String,
-            kindHint: String,
-            pageUrl: String,
-            referrerUrl: String
-        ) {
-            val sid = canal2StreamSessionId ?: return
-            if (!canal2Active || !canal2ExtractorMode || nativeStreamProxy.hasCapturedStream(sid)) return
+        private fun buildJsProbeHeaders(pageUrl: String, referrerUrl: String): Pair<LinkedHashMap<String, String>, String?> {
             val headers = LinkedHashMap<String, String>()
             val effectiveRef = when {
                 pageUrl.startsWith("http") -> pageUrl
@@ -1144,7 +1168,33 @@ class MainActivity : AppCompatActivity() {
                 headers["User-Agent"] = ua
             }
             val embedRef = if (effectiveRef.isNotBlank()) effectiveRef else canal2LastEmbedUrl
-            probeCandidateAsync(sid, url, headers, kindHint.ifBlank { null }, embedRef)
+            return Pair(headers, embedRef)
+        }
+
+        @JavascriptInterface
+        fun onJsManifestCaptured(
+            url: String,
+            manifestText: String,
+            pageUrl: String,
+            referrerUrl: String
+        ) {
+            val sid = canal2StreamSessionId ?: return
+            if (!canal2Active || !canal2ExtractorMode || nativeStreamProxy.hasCapturedStream(sid)) return
+            val (headers, embedRef) = buildJsProbeHeaders(pageUrl, referrerUrl)
+            probeCandidateAsync(sid, url, headers, "hls", embedRef, manifestText)
+        }
+
+        @JavascriptInterface
+        fun onJsStreamCandidate(
+            url: String,
+            kindHint: String,
+            pageUrl: String,
+            referrerUrl: String
+        ) {
+            val sid = canal2StreamSessionId ?: return
+            if (!canal2Active || !canal2ExtractorMode || nativeStreamProxy.hasCapturedStream(sid)) return
+            val (headers, embedRef) = buildJsProbeHeaders(pageUrl, referrerUrl)
+            probeCandidateAsync(sid, url, headers, kindHint.ifBlank { null }, embedRef, null)
         }
 
         @JavascriptInterface
@@ -1290,29 +1340,58 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
+        private fun promoteToFallbackPlayer() {
+            if (!canal2Active || canal2PrewarmOnly) return
+            val sid = canal2StreamSessionId
+            if (!sid.isNullOrBlank() && nativeStreamProxy.hasCapturedStream(sid)) return
+            canal2ExtractorMode = false
+            canal2UiMode = ExtractorUiMode.FALLBACK_PLAYER
+            applyCanal2Bounds(canal2LastBoundsJson)
+            val jsIntro = if (canal2IntroPlaying) "true" else "false"
+            val jsAudio = JSONObject.quote(canal2AudioPref)
+            binding.canal2WebView.evaluateJavascript(
+                "window.__lfSetAudioPref && window.__lfSetAudioPref($jsAudio);" +
+                    "window.__lfSetIntroState && window.__lfSetIntroState($jsIntro);",
+                null
+            )
+            dispatchEventToMainWebView("loveflix:canal2-video-alive")
+        }
+
         @JavascriptInterface
         fun onVideoAlive() {
-            // Ignored while extraction runs behind webView so screen never goes black
+            runOnUiThread {
+                promoteToFallbackPlayer()
+            }
         }
 
         @JavascriptInterface
         fun onChallengeVisible() {
-            // Never expose robot/Turnstile verification UI; solved & retried invisibly in background
+            runOnUiThread {
+                if (!canal2Active || canal2PrewarmOnly) return@runOnUiThread
+                val sid = canal2StreamSessionId
+                if (!sid.isNullOrBlank() && nativeStreamProxy.hasCapturedStream(sid)) return@runOnUiThread
+                canal2UiMode = ExtractorUiMode.CHALLENGE
+                applyCanal2Bounds(canal2LastBoundsJson)
+                dispatchEventToMainWebView("loveflix:canal2-challenge-visible")
+            }
         }
 
         @JavascriptInterface
         fun onChallengeCleared() {
-            // Keep container hidden behind webView
+            runOnUiThread {
+                if (!canal2Active) return@runOnUiThread
+                if (canal2UiMode == ExtractorUiMode.CHALLENGE) {
+                    canal2UiMode = ExtractorUiMode.HIDDEN
+                    applyCanal2Bounds(canal2LastBoundsJson)
+                }
+                dispatchEventToMainWebView("loveflix:canal2-challenge-cleared")
+            }
         }
 
         @JavascriptInterface
         fun onFallbackPlayerReady() {
             runOnUiThread {
-                val wasPrewarmOnly = canal2PrewarmOnly
-                closeCanal2Native()
-                if (!wasPrewarmOnly) {
-                    dispatchEventToMainWebView("loveflix:canal2-unavailable")
-                }
+                promoteToFallbackPlayer()
             }
         }
 

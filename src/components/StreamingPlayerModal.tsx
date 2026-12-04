@@ -95,6 +95,8 @@ export const StreamingPlayerModal: React.FC = () => {
   const [remoteSyncNotice, setRemoteSyncNotice] = useState<string | null>(null);
   const [nativeCapturedStream, setNativeCapturedStream] =
     useState<NativeCapturedStreamDetail | null>(null);
+  const [nativeInteractiveOverlay, setNativeInteractiveOverlay] =
+    useState<'none' | 'challenge' | 'fallback'>('none');
 
   const playerScreenRef = useRef<HTMLDivElement | null>(null);
   const videoStageRef = useRef<HTMLDivElement | null>(null);
@@ -846,6 +848,7 @@ export const StreamingPlayerModal: React.FC = () => {
     nativeTargetUrlRef.current = null;
     nativeWaitIntroSessionRef.current = null;
     setNativeCapturedStream(null);
+    setNativeInteractiveOverlay('none');
     setIsPlayingIntro(false);
     setIsNativeFullscreen(false);
     lastIntroContentKeyRef.current = null;
@@ -878,6 +881,7 @@ export const StreamingPlayerModal: React.FC = () => {
   // Native Android Extractor Bridge (Canal 2 & Canal 3): extracts stream into custom player, with invisible Turnstile / auto-server selection
   useEffect(() => {
     setNativeCapturedStream(null);
+    setNativeInteractiveOverlay('none');
     setNativeChannelFailed(false);
     nativeTargetUrlRef.current = null;
     nativeWaitIntroSessionRef.current = null;
@@ -1054,12 +1058,22 @@ export const StreamingPlayerModal: React.FC = () => {
         sessionId: detail.sessionId,
         waitIntro: effectiveIsPlayingIntroRef.current,
       };
+      setNativeInteractiveOverlay('none');
       setNativeCapturedStream(detail);
       setIframeLoading(true);
     };
-    const onVideoAlive = () => {};
-    const onChallengeVisible = () => {};
-    const onChallengeCleared = () => {};
+    const onVideoAlive = () => {
+      setNativeInteractiveOverlay('fallback');
+      setIframeLoading(false);
+    };
+    const onChallengeVisible = () => {
+      setNativeInteractiveOverlay('challenge');
+      setIframeLoading(false);
+    };
+    const onChallengeCleared = () => {
+      setNativeInteractiveOverlay((prev) => (prev === 'challenge' ? 'none' : prev));
+      setIframeLoading(true);
+    };
     const onNativeClose = () => handleClosePlayer();
     const onNativeToggleFs = () => handleToggleFullscreen();
     const handleNativeFailure = (allowFreshRetryFromPlaybackError: boolean) => {
@@ -1069,6 +1083,7 @@ export const StreamingPlayerModal: React.FC = () => {
       } catch {}
       nativeCanal2ActiveKeyRef.current = null;
       setNativeCapturedStream(null);
+      setNativeInteractiveOverlay('none');
 
       if (allowFreshRetryFromPlaybackError && !nativeCacheRetriedRef.current) {
         nativeCacheRetriedRef.current = true;
@@ -1092,11 +1107,12 @@ export const StreamingPlayerModal: React.FC = () => {
     const onNativeUnavailable = () => handleNativeFailure(false);
 
     // Watchdog: allow Turnstile + multi-server switching headroom before failing cleanly on the chosen channel
-    const extractionWatchdog = !nativeCapturedStream
-      ? setTimeout(() => {
-          handleNativeFailure(false);
-        }, 36000)
-      : null;
+    const extractionWatchdog =
+      !nativeCapturedStream && nativeInteractiveOverlay === 'none'
+        ? setTimeout(() => {
+            handleNativeFailure(false);
+          }, 42000)
+        : null;
 
     const onNativeNoVideoMessage = (ev: MessageEvent) => {
       const d = ev.data;
@@ -1128,6 +1144,7 @@ export const StreamingPlayerModal: React.FC = () => {
     useNativeExtractor,
     activePlayer,
     nativeCapturedStream,
+    nativeInteractiveOverlay,
     handleClosePlayer,
     handleToggleFullscreen,
   ]);
@@ -1373,6 +1390,7 @@ export const StreamingPlayerModal: React.FC = () => {
           !noPlayerChannelsAvailable &&
           !nativeChannelFailed &&
           !effectiveIsPlayingIntro &&
+          nativeInteractiveOverlay === 'none' &&
           (resolvingActiveImdb || iframeLoading || !shouldMountIframe || !streamSrc) ? (
             <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/90 pointer-events-none">
               <Loader2 className="w-8 h-8 animate-spin text-[#E50914]" />

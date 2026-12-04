@@ -236,13 +236,34 @@ class NativeStreamProxy {
         headers: Map<String, String>,
         cookieHeader: String?,
         hintKind: String?,
-        embedReferer: String? = null
+        embedReferer: String? = null,
+        prefetchedManifestText: String? = null
     ): CaptureResult? {
         val session = activeSession ?: return null
         if (session.sessionId != sid) return null
         if (!session.capturedUrl.isNullOrBlank()) return null
 
         if (!isLikelyStreamCandidate(candidateUrl, hintKind)) return null
+
+        val cleanHeaders = sanitizeHeaders(headers, session.userAgent)
+        val mergedCookie = resolveCookieHeader(candidateUrl, cookieHeader, embedReferer)
+        val hasPrefetchedManifest = !prefetchedManifestText.isNullOrBlank() &&
+            prefetchedManifestText.trimStart().startsWith("#EXTM3U")
+
+        if (hasPrefetchedManifest) {
+            return try {
+                validateAndCommitManifestText(
+                    session = session,
+                    sid = sid,
+                    resolvedUrl = candidateUrl,
+                    text = prefetchedManifestText!!,
+                    headers = cleanHeaders,
+                    cookieHeader = mergedCookie
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
 
         val attemptNum = session.probeAttempts.compute(candidateUrl) { _, cur ->
             val next = (cur ?: 0) + 1
@@ -255,8 +276,6 @@ class NativeStreamProxy {
             return null
         }
 
-        val cleanHeaders = sanitizeHeaders(headers, session.userAgent)
-        val mergedCookie = resolveCookieHeader(candidateUrl, cookieHeader)
         val headerStrategies = buildProbeHeaderStrategies(cleanHeaders, candidateUrl, embedReferer)
         val lower = candidateUrl.lowercase(Locale.ROOT)
         val expectHls = hintKind == "hls" || lower.contains(".m3u8") || lower.contains("m3u8") || lower.contains("/hlsv")
@@ -272,6 +291,87 @@ class NativeStreamProxy {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun validateAndCommitManifestText(
+        session: SessionState,
+        sid: String,
+        resolvedUrl: String,
+        text: String,
+        headers: Map<String, String>,
+        cookieHeader: String
+    ): CaptureResult? {
+        if (!text.trimStart().startsWith("#EXTM3U")) return null
+        if (activeSession !== session || session.sessionId != sid || !session.capturedUrl.isNullOrBlank()) {
+            return null
+        }
+
+        var strippedBumper = false
+        var finalManifestText = text
+        val isMaster = text.contains("#EXT-X-STREAM-INF")
+        if (isMaster) {
+            if (!hasAnyVideoVariant(text)) {
+                return null
+            }
+            val firstVariantUrl = findFirstVideoVariantUrl(text, resolvedUrl)
+            if (!firstVariantUrl.isNullOrBlank() && isSafeExternalHttpUrl(firstVariantUrl)) {
+                var rejectedAsBumper = false
+                try {
+                    val variantConn = openUpstreamConnection(
+                        firstVariantUrl,
+                        headers,
+                        resolveCookieHeader(firstVariantUrl, cookieHeader),
+                        rangeHeader = null,
+                        timeoutMs = 4500
+                    )
+                    try {
+                        val vStatus = variantConn.responseCode
+                        if (vStatus in 200..299) {
+                            val vBytes = readBoundedBytes(variantConn.inputStream, 2 * 1024 * 1024)
+                            val vText = vBytes?.toString(Charsets.UTF_8) ?: ""
+                            if (vText.trimStart().startsWith("#EXTM3U") && !vText.contains("#EXT-X-STREAM-INF")) {
+                                val vIsVod = vText.contains("#EXT-X-ENDLIST")
+                                val vAnalysis = analyzeMediaPlaylist(vText)
+                                if (vIsVod && vAnalysis.totalDurationSec in 0.1..89.9) {
+                                    rejectedAsBumper = true
+                                } else if (vAnalysis.bumperTrimmedText != null) {
+                                    strippedBumper = true
+                                }
+                            }
+                        }
+                    } finally {
+                        variantConn.disconnect()
+                    }
+                } catch (_: Exception) {
+                    // Keep valid master manifest; subresource proxy retries alternative header strategies
+                }
+                if (rejectedAsBumper) return null
+            }
+        } else {
+            if (looksLikeAudioOnlyMediaPlaylist(resolvedUrl, text)) {
+                return null
+            }
+            val isVod = text.contains("#EXT-X-ENDLIST")
+            val analysis = analyzeMediaPlaylist(text)
+            if (isVod && analysis.totalDurationSec in 0.1..89.9) {
+                return null
+            }
+            if (analysis.bumperTrimmedText != null) {
+                finalManifestText = analysis.bumperTrimmedText
+                strippedBumper = true
+            }
+        }
+
+        return commitCapture(
+            session = session,
+            sid = sid,
+            url = resolvedUrl,
+            kind = "hls",
+            headers = headers,
+            cookieHeader = cookieHeader,
+            prefetchedManifest = finalManifestText,
+            bumperStripped = strippedBumper
+        )
     }
 
     private fun originOfUrl(rawUrl: String?): String? {
@@ -356,7 +456,10 @@ class NativeStreamProxy {
         hintKind: String?
     ): CaptureResult? {
         for ((idx, headers) in headerStrategies.withIndex()) {
-            val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = null, timeoutMs = 8000)
+            if (activeSession !== session || session.sessionId != sid || !session.capturedUrl.isNullOrBlank()) {
+                return null
+            }
+            val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = null, timeoutMs = 6000)
             try {
                 val status = conn.responseCode
                 if (status == 400 || status == 401 || status == 403 || status == 404 || status == 422) {
@@ -396,76 +499,14 @@ class NativeStreamProxy {
 
                 val bytes = readBoundedBytes(conn.inputStream, 2 * 1024 * 1024) ?: return null
                 val text = bytes.toString(Charsets.UTF_8)
-                if (!text.trimStart().startsWith("#EXTM3U")) return null
-
                 val resolvedUrl = conn.url?.toString() ?: candidateUrl
-                var strippedBumper = false
-                var finalManifestText = text
-                val isMaster = text.contains("#EXT-X-STREAM-INF")
-                if (isMaster) {
-                    if (!hasAnyVideoVariant(text)) {
-                        return null
-                    }
-                    val firstVariantUrl = findFirstVideoVariantUrl(text, resolvedUrl)
-                    if (!firstVariantUrl.isNullOrBlank() && isSafeExternalHttpUrl(firstVariantUrl)) {
-                        var rejectedAsBumper = false
-                        try {
-                            val variantConn = openUpstreamConnection(
-                                firstVariantUrl,
-                                headers,
-                                resolveCookieHeader(firstVariantUrl, cookieHeader),
-                                rangeHeader = null,
-                                timeoutMs = 6000
-                            )
-                            try {
-                                val vStatus = variantConn.responseCode
-                                if (vStatus in 200..299) {
-                                    val vBytes = readBoundedBytes(variantConn.inputStream, 2 * 1024 * 1024)
-                                    val vText = vBytes?.toString(Charsets.UTF_8) ?: ""
-                                    if (vText.trimStart().startsWith("#EXTM3U") && !vText.contains("#EXT-X-STREAM-INF")) {
-                                        val vIsVod = vText.contains("#EXT-X-ENDLIST")
-                                        val vAnalysis = analyzeMediaPlaylist(vText)
-                                        if (vIsVod && vAnalysis.totalDurationSec in 0.1..89.9) {
-                                            // Master points to a short ad/selo/decoy clip
-                                            rejectedAsBumper = true
-                                        } else if (vAnalysis.bumperTrimmedText != null) {
-                                            strippedBumper = true
-                                        }
-                                    }
-                                }
-                            } finally {
-                                variantConn.disconnect()
-                            }
-                        } catch (_: Exception) {
-                            // Keep valid master manifest; subresource proxy retries alternative header strategies
-                        }
-                        if (rejectedAsBumper) return null
-                    }
-                } else {
-                    if (looksLikeAudioOnlyMediaPlaylist(resolvedUrl, text)) {
-                        return null
-                    }
-                    val isVod = text.contains("#EXT-X-ENDLIST")
-                    val analysis = analyzeMediaPlaylist(text)
-                    if (isVod && analysis.totalDurationSec in 0.1..89.9) {
-                        // Too short VOD: likely an ad, bumper, decoy, or selo pre-roll clip
-                        return null
-                    }
-                    if (analysis.bumperTrimmedText != null) {
-                        finalManifestText = analysis.bumperTrimmedText
-                        strippedBumper = true
-                    }
-                }
-
-                return commitCapture(
+                return validateAndCommitManifestText(
                     session = session,
                     sid = sid,
-                    url = resolvedUrl,
-                    kind = "hls",
+                    resolvedUrl = resolvedUrl,
+                    text = text,
                     headers = headers,
-                    cookieHeader = cookieHeader,
-                    prefetchedManifest = finalManifestText,
-                    bumperStripped = strippedBumper
+                    cookieHeader = cookieHeader
                 )
             } finally {
                 conn.disconnect()
@@ -482,14 +523,17 @@ class NativeStreamProxy {
         cookieHeader: String
     ): CaptureResult? {
         for ((idx, headers) in headerStrategies.withIndex()) {
-            val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = "bytes=0-1", timeoutMs = 8000)
+            if (activeSession !== session || session.sessionId != sid || !session.capturedUrl.isNullOrBlank()) {
+                return null
+            }
+            val conn = openUpstreamConnection(candidateUrl, headers, cookieHeader, rangeHeader = "bytes=0-1", timeoutMs = 6000)
             try {
                 val status = conn.responseCode
                 if (status == 400 || status == 401 || status == 403 || status == 404 || status == 422) {
                     if (idx < headerStrategies.lastIndex) continue
                     return null
                 }
-                if (status !in 200..299) return null
+                if (status !in 200..299 && status != 206) return null
                 val contentType = (conn.contentType ?: "").lowercase(Locale.ROOT)
                 val isVideo = contentType.startsWith("video/") ||
                     (contentType.contains("application/octet-stream") &&
@@ -631,7 +675,11 @@ class NativeStreamProxy {
         if (!isSafeExternalHttpUrl(targetUrl)) return errorResponse(403, "Forbidden")
 
         val cachedText = session.prefetchedManifestText
-        session.prefetchedManifestText = null
+        val isStaticVodOrMaster = !cachedText.isNullOrBlank() &&
+            (cachedText.contains("#EXT-X-STREAM-INF") || cachedText.contains("#EXT-X-ENDLIST"))
+        if (!isStaticVodOrMaster) {
+            session.prefetchedManifestText = null
+        }
 
         val manifestText = if (!cachedText.isNullOrBlank()) {
             cachedText
@@ -1186,17 +1234,29 @@ class NativeStreamProxy {
         return out
     }
 
-    private fun resolveCookieHeader(url: String, fallbackCookie: String?): String {
+    private fun resolveCookieHeader(
+        url: String,
+        fallbackCookie: String?,
+        embedReferer: String? = null
+    ): String {
         val cmCookie = try {
             CookieManager.getInstance().getCookie(url)
         } catch (_: Exception) {
             null
         }
-        return when {
-            !cmCookie.isNullOrBlank() -> cmCookie
-            !fallbackCookie.isNullOrBlank() -> fallbackCookie
-            else -> ""
+        if (!cmCookie.isNullOrBlank()) return cmCookie
+        if (!fallbackCookie.isNullOrBlank()) return fallbackCookie
+        if (!embedReferer.isNullOrBlank()) {
+            val urlHost = try { Uri.parse(url).host?.lowercase(Locale.ROOT) } catch (_: Exception) { null }
+            val refHost = try { Uri.parse(embedReferer).host?.lowercase(Locale.ROOT) } catch (_: Exception) { null }
+            if (!urlHost.isNullOrBlank() && !refHost.isNullOrBlank() &&
+                (urlHost == refHost || urlHost.endsWith(".$refHost") || refHost.endsWith(".$urlHost"))
+            ) {
+                val refCookie = try { CookieManager.getInstance().getCookie(embedReferer) } catch (_: Exception) { null }
+                if (!refCookie.isNullOrBlank()) return refCookie
+            }
         }
+        return ""
     }
 
     private fun openUpstreamConnection(
@@ -1226,9 +1286,9 @@ class NativeStreamProxy {
                 headers.entries.firstOrNull { it.key.equals("origin", true) }?.value?.let {
                     setRequestProperty("Origin", it)
                 }
-                headers.entries.firstOrNull { it.key.equals("accept-language", true) }?.value?.let {
-                    setRequestProperty("Accept-Language", it)
-                }
+                val acceptLang = headers.entries.firstOrNull { it.key.equals("accept-language", true) }?.value
+                    ?: "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7"
+                setRequestProperty("Accept-Language", acceptLang)
                 headers.entries.firstOrNull { it.key.equals("authorization", true) }?.value?.let {
                     setRequestProperty("Authorization", it)
                 }

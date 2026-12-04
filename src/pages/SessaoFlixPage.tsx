@@ -155,6 +155,8 @@ export const SessaoFlixPage: React.FC = () => {
   const [remoteSyncNotice, setRemoteSyncNotice] = useState<string | null>(null);
   const [nativeCapturedStream, setNativeCapturedStream] =
     useState<NativeCapturedStreamDetail | null>(null);
+  const [nativeInteractiveOverlay, setNativeInteractiveOverlay] =
+    useState<'none' | 'challenge' | 'fallback'>('none');
 
   // Official Love Flix Opening Intro State
   const [isPlayingIntro, setIsPlayingIntro] = useState(false);
@@ -1332,6 +1334,7 @@ export const SessaoFlixPage: React.FC = () => {
   // Native Android Extractor Bridge (Canal 2 & Canal 3) inside Sessão Flix
   useEffect(() => {
     setNativeCapturedStream(null);
+    setNativeInteractiveOverlay('none');
     setNativeChannelFailed(false);
     nativeRoomTargetUrlRef.current = null;
     nativeWaitIntroSessionRef.current = null;
@@ -1510,12 +1513,22 @@ export const SessaoFlixPage: React.FC = () => {
         sessionId: detail.sessionId,
         waitIntro: effectiveIsPlayingIntroRef.current,
       };
+      setNativeInteractiveOverlay('none');
       setNativeCapturedStream(detail);
       setIframeLoading(true);
     };
-    const onVideoAlive = () => {};
-    const onChallengeVisible = () => {};
-    const onChallengeCleared = () => {};
+    const onVideoAlive = () => {
+      setNativeInteractiveOverlay('fallback');
+      setIframeLoading(false);
+    };
+    const onChallengeVisible = () => {
+      setNativeInteractiveOverlay('challenge');
+      setIframeLoading(false);
+    };
+    const onChallengeCleared = () => {
+      setNativeInteractiveOverlay((prev) => (prev === 'challenge' ? 'none' : prev));
+      setIframeLoading(true);
+    };
     const onNativeToggleFs = () => toggleRoomStageFullscreen();
     const onNativeClose = () => {
       if (isStageFullscreen) {
@@ -1528,6 +1541,7 @@ export const SessaoFlixPage: React.FC = () => {
       } catch {}
       nativeRoomCanal2ActiveRef.current = false;
       setNativeCapturedStream(null);
+      setNativeInteractiveOverlay('none');
       setIsParticipantsOpen(false);
       disconnectExternalRoom();
     };
@@ -1538,6 +1552,7 @@ export const SessaoFlixPage: React.FC = () => {
       } catch {}
       nativeRoomCanal2ActiveRef.current = false;
       setNativeCapturedStream(null);
+      setNativeInteractiveOverlay('none');
 
       if (allowFreshRetryFromPlaybackError && !nativeCacheRetriedRef.current) {
         nativeCacheRetriedRef.current = true;
@@ -1560,11 +1575,12 @@ export const SessaoFlixPage: React.FC = () => {
     };
     const onNativeUnavailable = () => handleRoomNativeFailure(false);
 
-    const extractionWatchdog = !nativeCapturedStream
-      ? setTimeout(() => {
-          handleRoomNativeFailure(false);
-        }, 36000)
-      : null;
+    const extractionWatchdog =
+      !nativeCapturedStream && nativeInteractiveOverlay === 'none'
+        ? setTimeout(() => {
+            handleRoomNativeFailure(false);
+          }, 42000)
+        : null;
 
     const onNativeNoVideoMessage = (ev: MessageEvent) => {
       const d = ev.data;
@@ -1597,6 +1613,7 @@ export const SessaoFlixPage: React.FC = () => {
     syncedMedia,
     currentChannel,
     nativeCapturedStream,
+    nativeInteractiveOverlay,
     isStageFullscreen,
     toggleRoomStageFullscreen,
     disconnectExternalRoom,
@@ -1856,6 +1873,7 @@ export const SessaoFlixPage: React.FC = () => {
                     </div>
                   )}
                   {!effectiveIsPlayingIntro &&
+                    nativeInteractiveOverlay === 'none' &&
                     (resolvingRoomImdb || iframeLoading || !shouldMountIframe || !streamSrc) && (
                     <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/90">
                       <Loader2 className="h-8 w-8 animate-spin text-[#E50914]" />

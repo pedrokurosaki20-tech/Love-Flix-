@@ -159,8 +159,21 @@ function isStreamBetterProvider(host: string): boolean {
 let cachedSuperCdnCookie: { cookie: string; expiresAt: number } | null = null;
 let inFlightCookieFetch: Promise<string> | null = null;
 let superCdnHostDownUntil = 0;
-const SUPERCDN_HOST_COOLDOWN_MS = 3 * 60 * 1000;
-const SUPERCDN_PROBE_TIMEOUT_MS = 2200;
+let superCdnConsecutiveFailures = 0;
+const SUPERCDN_HOST_COOLDOWN_MS = 15 * 1000;
+const SUPERCDN_PROBE_TIMEOUT_MS = 4500;
+
+function markSuperCdnSuccess(): void {
+  superCdnConsecutiveFailures = 0;
+  superCdnHostDownUntil = 0;
+}
+
+function markSuperCdnTransportFailure(): void {
+  superCdnConsecutiveFailures += 1;
+  if (superCdnConsecutiveFailures >= 3) {
+    superCdnHostDownUntil = Date.now() + SUPERCDN_HOST_COOLDOWN_MS;
+  }
+}
 
 async function getSuperCdnCookie(): Promise<string> {
   if (superCdnHostDownUntil > Date.now()) {
@@ -189,10 +202,11 @@ async function getSuperCdnCookie(): Promise<string> {
           cookie,
           expiresAt: Date.now() + 30 * 60 * 1000,
         };
+        markSuperCdnSuccess();
         return cookie;
       }
     } catch {
-      superCdnHostDownUntil = Date.now() + SUPERCDN_HOST_COOLDOWN_MS;
+      markSuperCdnTransportFailure();
     }
     return '';
   })();
@@ -236,14 +250,11 @@ async function resolveAllTitleProviders(params: {
         : `${SUPERCDN_BASE_URL}/tvshow/${imdb}/${season}/${episode}`;
 
     if (hasValidImdb && superCdnHostDownUntil <= Date.now()) {
-      const pageController = new AbortController();
-      const pageTimeout = setTimeout(() => pageController.abort(), SUPERCDN_PROBE_TIMEOUT_MS);
-
       try {
         const cachedCookie =
-          cachedSuperCdnCookie && cachedSuperCdnCookie.expiresAt > Date.now()
+          (cachedSuperCdnCookie && cachedSuperCdnCookie.expiresAt > Date.now()
             ? cachedSuperCdnCookie.cookie
-            : '';
+            : '') || (await getSuperCdnCookie());
         let pageRes = await fetch(superCdnPageUrl, {
           method: 'GET',
           headers: {
@@ -253,11 +264,12 @@ async function resolveAllTitleProviders(params: {
             'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
             ...(cachedCookie ? { Cookie: cachedCookie } : {}),
           },
-          signal: pageController.signal,
+          signal: AbortSignal.timeout(SUPERCDN_PROBE_TIMEOUT_MS),
         });
 
         let activeCookie = cachedCookie;
         if (pageRes.status === 401 || pageRes.status === 403) {
+          cachedSuperCdnCookie = null;
           const freshCookie = await getSuperCdnCookie();
           if (freshCookie) {
             activeCookie = freshCookie;
@@ -270,7 +282,7 @@ async function resolveAllTitleProviders(params: {
                 'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
                 Cookie: freshCookie,
               },
-              signal: pageController.signal,
+              signal: AbortSignal.timeout(SUPERCDN_PROBE_TIMEOUT_MS),
             });
           }
         }
@@ -279,25 +291,43 @@ async function resolveAllTitleProviders(params: {
         const respCookies = extractCookieHeader(pageRes.headers);
         cookieHeader = respCookies || activeCookie;
         html = pageRes.ok ? await pageRes.text() : '';
-        superCdnHostDownUntil = 0;
+        markSuperCdnSuccess();
       } catch {
         pageOk = false;
-        superCdnHostDownUntil = Date.now() + SUPERCDN_HOST_COOLDOWN_MS;
-      } finally {
-        clearTimeout(pageTimeout);
+        markSuperCdnTransportFailure();
       }
     }
 
-    const candidates: Array<{ videoId: string; isDublado: boolean }> = [];
+    const candidates: Array<{
+      videoId: string;
+      isDublado: boolean;
+      directUrl?: string;
+      directCaptionUrl?: string | null;
+    }> = [];
     const seenIds = new Set<string>();
-    const pushCandidate = (idRaw: string, isDublado: boolean) => {
+    const pushCandidate = (
+      idRaw: string,
+      isDublado: boolean,
+      directUrl?: string,
+      directCaptionUrl?: string | null
+    ) => {
       const id = idRaw.trim();
-      const isValidId = id.startsWith('dyn:') || /^\d+$/.test(id);
+      const isValidId = id.startsWith('dyn:') || /^\d+$/.test(id) || Boolean(directUrl);
       if (id && isValidId && !seenIds.has(id)) {
         seenIds.add(id);
-        candidates.push({ videoId: id, isDublado });
+        candidates.push({
+          videoId: id,
+          isDublado,
+          ...(directUrl ? { directUrl } : {}),
+          ...(directCaptionUrl !== undefined ? { directCaptionUrl } : {}),
+        });
       }
     };
+
+    const playerToken =
+      html.match(/player_token\s*:\s*['"]([^'"]+)['"]/i)?.[1] ||
+      html.match(/TVSHOW_TOKEN\s*=\s*['"]([^'"]+)['"]/i)?.[1] ||
+      '';
 
     if (pageOk && html) {
       const groupRegex =
@@ -357,6 +387,11 @@ async function resolveAllTitleProviders(params: {
 
         if (episodeContentId) {
           try {
+            const optBody = new URLSearchParams({
+              action: 'getOptions',
+              contentid: episodeContentId,
+              ...(playerToken ? { player_token: playerToken } : {}),
+            });
             const optRes = await fetch(`${SUPERCDN_BASE_URL}/api`, {
               method: 'POST',
               headers: {
@@ -367,26 +402,31 @@ async function resolveAllTitleProviders(params: {
                 'User-Agent': BROWSER_USER_AGENT,
                 ...(cookieHeader ? { Cookie: cookieHeader } : {}),
               },
-              body: new URLSearchParams({
-                action: 'getOptions',
-                contentid: episodeContentId,
-              }).toString(),
+              body: optBody.toString(),
               signal: AbortSignal.timeout(6500),
             });
 
             if (optRes.ok) {
               const optText = await optRes.text();
               const optJson = JSON.parse(optText) as {
-                data?: { options?: Array<{ ID: number | string; type?: string | number }> };
+                errors?: string | number;
+                data?: {
+                  options?: Array<{
+                    ID: number | string;
+                    type?: string | number;
+                    url?: string;
+                    caption_url?: string | null;
+                  }>;
+                };
               };
               const rawOptions = optJson?.data?.options || [];
               const dublado = rawOptions.filter((o) => String(o.type) === '1');
               const legendado = rawOptions.filter((o) => String(o.type) !== '1');
               for (const opt of dublado) {
-                pushCandidate(String(opt.ID || ''), true);
+                pushCandidate(String(opt.ID || opt.url || ''), true, opt.url, opt.caption_url ?? null);
               }
               for (const opt of legendado) {
-                pushCandidate(String(opt.ID || ''), false);
+                pushCandidate(String(opt.ID || opt.url || ''), false, opt.url, opt.caption_url ?? null);
               }
             }
           } catch {
@@ -400,6 +440,25 @@ async function resolveAllTitleProviders(params: {
       await Promise.all(
         candidates.slice(0, 8).map(async (cand): Promise<ResolvedProviderOption | null> => {
           try {
+            if (cand.directUrl) {
+              const decodedDirect = decodeSuperCdnVideoUrl(cand.directUrl);
+              if (decodedDirect && /^https?:\/\//i.test(decodedDirect)) {
+                const directHost = new URL(decodedDirect).hostname.toLowerCase();
+                return {
+                  videoId: cand.videoId,
+                  url: decodedDirect,
+                  captionUrl: cand.directCaptionUrl || null,
+                  host: directHost,
+                  isDublado: cand.isDublado,
+                };
+              }
+            }
+
+            const playerBody = new URLSearchParams({
+              action: 'getPlayer',
+              video_id: cand.videoId,
+              ...(playerToken ? { player_token: playerToken } : {}),
+            });
             const playerRes = await fetch(`${SUPERCDN_BASE_URL}/api`, {
               method: 'POST',
               headers: {
@@ -410,15 +469,13 @@ async function resolveAllTitleProviders(params: {
                 'User-Agent': BROWSER_USER_AGENT,
                 ...(cookieHeader ? { Cookie: cookieHeader } : {}),
               },
-              body: new URLSearchParams({
-                action: 'getPlayer',
-                video_id: cand.videoId,
-              }).toString(),
+              body: playerBody.toString(),
               signal: AbortSignal.timeout(6500),
             });
             if (!playerRes.ok) return null;
             const rawBody = await playerRes.text();
             const playerJson = JSON.parse(rawBody) as {
+              errors?: string | number;
               data?: { video_url?: string; video_caption_url?: string | null };
             };
             const rawVideoUrl = playerJson?.data?.video_url;
@@ -447,8 +504,8 @@ async function resolveAllTitleProviders(params: {
     const slot1Original = nativeOptions.find((o) => !o.isDublado) || null;
     let slot1Fallback: ResolvedProviderOption | null = null;
     let slot1AlternateFallback: ResolvedProviderOption | null = null;
-    if (!slot1Dublado && !slot1Original) {
-      if (type === 'movie' && (hasValidImdb || tmdbId)) {
+    if (type === 'movie' && (hasValidImdb || tmdbId)) {
+      if (!slot1Dublado && !slot1Original) {
         const movieRef = hasValidImdb ? imdb : tmdbId;
         slot1Fallback = {
           videoId: 'fallback-vaiquecol',
@@ -457,16 +514,20 @@ async function resolveAllTitleProviders(params: {
           host: 'vaiquecol.com',
           isDublado: true,
         };
-        if (hasValidImdb && tmdbId && tmdbId !== imdb) {
-          slot1AlternateFallback = {
-            videoId: 'fallback-vaiquecol-alt',
-            url: `https://vaiquecol.com/embed2/${tmdbId}`,
-            captionUrl: null,
-            host: 'vaiquecol.com',
-            isDublado: true,
-          };
-        }
-      } else if (type === 'tvshow' && (tmdbId || hasValidImdb)) {
+      }
+      if (hasValidImdb && tmdbId && tmdbId !== imdb) {
+        const primaryUrl = slot1Dublado?.url || slot1Original?.url || '';
+        const altRef = primaryUrl.includes(tmdbId) && !primaryUrl.includes(imdb) ? imdb : tmdbId;
+        slot1AlternateFallback = {
+          videoId: 'fallback-vaiquecol-alt',
+          url: `https://vaiquecol.com/embed2/${altRef}`,
+          captionUrl: null,
+          host: 'vaiquecol.com',
+          isDublado: true,
+        };
+      }
+    } else if (type === 'tvshow' && (tmdbId || hasValidImdb)) {
+      if (!slot1Dublado && !slot1Original) {
         const seriesRef = tmdbId || imdb;
         slot1Fallback = {
           videoId: 'fallback-vaiquecol',
@@ -475,15 +536,17 @@ async function resolveAllTitleProviders(params: {
           host: 'vaiquecol.com',
           isDublado: true,
         };
-        if (tmdbId && hasValidImdb && imdb !== tmdbId) {
-          slot1AlternateFallback = {
-            videoId: 'fallback-vaiquecol-alt',
-            url: `https://vaiquecol.com/embed2/${imdb}-${season}-${episode}`,
-            captionUrl: null,
-            host: 'vaiquecol.com',
-            isDublado: true,
-          };
-        }
+      }
+      if (tmdbId && hasValidImdb && imdb !== tmdbId) {
+        const primaryUrl = slot1Dublado?.url || slot1Original?.url || '';
+        const altRef = primaryUrl.includes(imdb) && !primaryUrl.includes(tmdbId) ? tmdbId : imdb;
+        slot1AlternateFallback = {
+          videoId: 'fallback-vaiquecol-alt',
+          url: `https://vaiquecol.com/embed2/${altRef}-${season}-${episode}`,
+          captionUrl: null,
+          host: 'vaiquecol.com',
+          isDublado: true,
+        };
       }
     }
 
@@ -521,6 +584,7 @@ async function resolveAllTitleProviders(params: {
       }
     }
 
+    const hasFullResolution = !hasValidImdb || pageOk;
     const mapped: TitleProvidersMap = {
       slot1Dublado,
       slot1Original,
@@ -530,7 +594,7 @@ async function resolveAllTitleProviders(params: {
       slot3Url,
       hasExplicitSuperFlix: Boolean(superFlixOption),
       hasExplicitStreamBetter: Boolean(streamBetterOption || otherThirdPartyOption),
-      expiresAt: Date.now() + TITLE_PROVIDERS_TTL_MS,
+      expiresAt: Date.now() + (hasFullResolution ? TITLE_PROVIDERS_TTL_MS : 15 * 1000),
     };
     titleProvidersCache.set(mapKey, mapped);
     return mapped;
@@ -621,7 +685,7 @@ export async function resolveSuperCdnChannel(params: {
           : Promise.resolve(true as const),
       ]);
 
-      if (!providers.slot2Url || sfCatalog !== true || episodeReleased === false) {
+      if (!providers.slot2Url || sfCatalog === false || episodeReleased === false) {
         return {
           kind: 'html',
           available: false,
@@ -725,7 +789,7 @@ export async function resolveSuperCdnChannel(params: {
     if (parsedUrl && (parsedHost.includes('vaiquecol') || parsedHost.includes('plenoflu'))) {
       const candidateEmbedUrls = [resolvedStreamUrl];
       if (
-        slot1.videoId === 'fallback-vaiquecol' &&
+        parsedHost.includes('vaiquecol') &&
         providers.slot1AlternateFallback?.url &&
         providers.slot1AlternateFallback.url !== resolvedStreamUrl
       ) {
