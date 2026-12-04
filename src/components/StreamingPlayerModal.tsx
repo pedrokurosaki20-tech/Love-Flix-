@@ -1083,10 +1083,10 @@ export const StreamingPlayerModal: React.FC = () => {
       } catch {}
       nativeCanal2ActiveKeyRef.current = null;
       setNativeCapturedStream(null);
-      setNativeInteractiveOverlay('none');
 
       if (allowFreshRetryFromPlaybackError && !nativeCacheRetriedRef.current) {
         nativeCacheRetriedRef.current = true;
+        setNativeInteractiveOverlay('none');
         if (targetInfo?.url) {
           try {
             window.LoveFlixNative?.invalidateNativeChannelCache?.(
@@ -1100,7 +1100,32 @@ export const StreamingPlayerModal: React.FC = () => {
         return;
       }
 
+      if (
+        allowFreshRetryFromPlaybackError &&
+        targetInfo?.url &&
+        typeof window.LoveFlixNative?.openNativeFallbackPlayer === 'function'
+      ) {
+        const bounds = computeNormalizedElementBounds(videoStageRef.current, {
+          visible: true,
+          showFloatingControls: shouldShowNativeFloatingControls(),
+        });
+        nativeCanal2ActiveKeyRef.current = `fallback-${targetInfo.channel}-${targetInfo.url}`;
+        try {
+          window.LoveFlixNative.openNativeFallbackPlayer(
+            targetInfo.channel,
+            targetInfo.url,
+            preferredAudio,
+            effectiveIsPlayingIntroRef.current,
+            JSON.stringify(bounds)
+          );
+          setNativeInteractiveOverlay('fallback');
+          setIframeLoading(false);
+          return;
+        } catch {}
+      }
+
       // Strictly stay on the user-selected channel; never jump to another channel
+      setNativeInteractiveOverlay('none');
       setNativeChannelFailed(true);
       setIframeLoading(false);
     };
@@ -1111,7 +1136,7 @@ export const StreamingPlayerModal: React.FC = () => {
       !nativeCapturedStream && nativeInteractiveOverlay === 'none'
         ? setTimeout(() => {
             handleNativeFailure(false);
-          }, 42000)
+          }, 55000)
         : null;
 
     const onNativeNoVideoMessage = (ev: MessageEvent) => {
@@ -1145,6 +1170,8 @@ export const StreamingPlayerModal: React.FC = () => {
     activePlayer,
     nativeCapturedStream,
     nativeInteractiveOverlay,
+    preferredAudio,
+    shouldShowNativeFloatingControls,
     handleClosePlayer,
     handleToggleFullscreen,
   ]);

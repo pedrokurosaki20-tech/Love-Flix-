@@ -415,16 +415,66 @@ object Canal2Automation {
                                                     }
                                                 }).catch(function() {});
                                             } else if ((!isImgOrFontExt || cl === 0 || cl <= 524288) && cloned.body && typeof cloned.body.getReader === 'function' && typeof TextDecoder === 'function') {
-                                                var reader = cloned.body.getReader();
-                                                reader.read().then(function(chunk) {
-                                                    try { reader.cancel(); } catch (e) {}
-                                                    if (chunk && chunk.value) {
-                                                        var head = new TextDecoder('utf-8', { fatal: false }).decode(chunk.value.slice(0, 96));
-                                                        if (head && head.trimStart().indexOf('#EXTM3U') === 0) {
-                                                            reportStreamCandidate(finalUrl, 'hls');
+                                                (function(urlRef, respBody) {
+                                                    var reader = respBody.getReader();
+                                                    var chunks = [];
+                                                    var totalBytes = 0;
+                                                    var isM3u = false;
+                                                    var MAX_MANIFEST_BYTES = 1048576;
+                                                    function finishM3u() {
+                                                        try {
+                                                            var merged = new Uint8Array(totalBytes);
+                                                            var offset = 0;
+                                                            for (var ci = 0; ci < chunks.length; ci++) {
+                                                                merged.set(chunks[ci], offset);
+                                                                offset += chunks[ci].length;
+                                                            }
+                                                            var fullTxt = new TextDecoder('utf-8', { fatal: false }).decode(merged);
+                                                            if (fullTxt && fullTxt.trimStart().indexOf('#EXTM3U') === 0) {
+                                                                reportManifestCaptured(urlRef, fullTxt);
+                                                            } else {
+                                                                reportStreamCandidate(urlRef, 'hls');
+                                                            }
+                                                        } catch (e) {
+                                                            reportStreamCandidate(urlRef, 'hls');
                                                         }
                                                     }
-                                                }).catch(function() {});
+                                                    function readNext() {
+                                                        reader.read().then(function(resChunk) {
+                                                            if (!resChunk) return;
+                                                            var val = resChunk.value;
+                                                            if (val && val.length > 0) {
+                                                                if (!isM3u) {
+                                                                    var head = new TextDecoder('utf-8', { fatal: false }).decode(val.slice(0, 96));
+                                                                    if (!head || head.trimStart().indexOf('#EXTM3U') !== 0) {
+                                                                        try { reader.cancel(); } catch (e) {}
+                                                                        return;
+                                                                    }
+                                                                    isM3u = true;
+                                                                }
+                                                                if (totalBytes + val.length > MAX_MANIFEST_BYTES) {
+                                                                    try { reader.cancel(); } catch (e) {}
+                                                                    reportStreamCandidate(urlRef, 'hls');
+                                                                    return;
+                                                                }
+                                                                chunks.push(val);
+                                                                totalBytes += val.length;
+                                                            }
+                                                            if (resChunk.done) {
+                                                                if (isM3u) finishM3u();
+                                                                return;
+                                                            }
+                                                            if (isM3u) {
+                                                                readNext();
+                                                            } else {
+                                                                try { reader.cancel(); } catch (e) {}
+                                                            }
+                                                        }).catch(function() {
+                                                            if (isM3u) reportStreamCandidate(urlRef, 'hls');
+                                                        });
+                                                    }
+                                                    readNext();
+                                                })(finalUrl, cloned.body);
                                             }
                                         }
                                     }).catch(function() {});
@@ -1577,6 +1627,8 @@ object Canal2Automation {
                         }
                     }
 
+                    var prewarmRetryAttempted = false;
+
                     function handleInvisibleTurnstileRecovery() {
                         var now = Date.now();
                         if (!turnstileFirstSeenAt) {
@@ -1613,7 +1665,7 @@ object Canal2Automation {
                             }
                         }
 
-                        // 1. Check explicit retry button or Turnstile error message and retry automatically
+                        // 1. Check explicit retry button or Turnstile error message
                         var retryBtn = document.querySelector('.captcha-retry.show, #tsRetry');
                         if (!retryBtn) {
                             var allBtns = document.querySelectorAll('button, a');
@@ -1629,17 +1681,36 @@ object Canal2Automation {
                         var hasTsError = /n[aã]o\s+foi\s+poss[ií]vel\s+carregar\s+a\s+verifica[cç][aã]o|verifica[cç][aã]o\s+expirada|n[aã]o\s+deu\s+pra\s+confirmar/i.test(bodyTxt);
 
                         if ((retryBtn && isVisibleEl(retryBtn)) || hasTsError) {
+                            if (isPrewarmOnly()) {
+                                // During background prewarm, try at most once and never kill or loop reloads
+                                if (!prewarmRetryAttempted && (now - turnstileLastActionAt) >= 2000) {
+                                    prewarmRetryAttempted = true;
+                                    turnstileLastActionAt = now;
+                                    if (retryBtn && isVisibleEl(retryBtn)) {
+                                        triggerJsClick(retryBtn);
+                                    }
+                                }
+                                return;
+                            }
+                            if (challengeVisibleSent) {
+                                // Challenge is already visible inside Love Flix — let user tap retry/Turnstile manually
+                                return;
+                            }
                             if ((now - turnstileLastActionAt) >= 1500) {
                                 turnstileLastActionAt = now;
-                                var cnt = bumpTurnstileReloadCount();
-                                if (cnt > 4) {
-                                    notifyUnavailable();
-                                    return;
-                                }
-                                if (retryBtn && isVisibleEl(retryBtn)) {
-                                    triggerJsClick(retryBtn);
+                                var cnt = getTurnstileReloadCount();
+                                if (cnt < 1) {
+                                    bumpTurnstileReloadCount();
+                                    if (retryBtn && isVisibleEl(retryBtn)) {
+                                        triggerJsClick(retryBtn);
+                                    } else {
+                                        location.reload();
+                                    }
                                 } else {
-                                    location.reload();
+                                    // Surface interactive Turnstile + retry UI inside #SuperCDNContainerVideo instead of killing
+                                    challengeVisibleSent = true;
+                                    try { window.LoveFlixCanal2Bridge && window.LoveFlixCanal2Bridge.onChallengeVisible(); } catch (e) {}
+                                    try { window.top.postMessage({ type: 'LF_CANAL2_CHALLENGE_VISIBLE' }, '*'); } catch (e) {}
                                 }
                             }
                             return;
@@ -1675,27 +1746,74 @@ object Canal2Automation {
                             }
                         }
 
-                        // 3. If Turnstile still hasn't cleared after 6s (e.g. interactive check on 4G CGNAT),
-                        // surface it cleanly inside Love Flix's #SuperCDNContainerVideo so user can pass it.
-                        if (elapsed >= 6000 && !challengeVisibleSent && !isPrewarmOnly()) {
+                        // 3. If Turnstile still hasn't cleared after 4.5s (e.g. interactive check on 4G CGNAT),
+                        // surface it cleanly inside Love Flix's #SuperCDNContainerVideo and keep waiting patiently.
+                        if (elapsed >= 4500 && !challengeVisibleSent && !isPrewarmOnly()) {
                             challengeVisibleSent = true;
                             try { window.LoveFlixCanal2Bridge && window.LoveFlixCanal2Bridge.onChallengeVisible(); } catch (e) {}
                             try { window.top.postMessage({ type: 'LF_CANAL2_CHALLENGE_VISIBLE' }, '*'); } catch (e) {}
                             return;
                         }
+                    }
 
-                        // 4. Patience limit: during prewarm or unresolvable stall, reload cleanly or notify after 45s
-                        if (isPrewarmOnly()) {
-                            if (elapsed >= 13000 && (now - turnstileLastActionAt) >= 2000) {
-                                turnstileLastActionAt = now;
-                                var preReloads = bumpTurnstileReloadCount();
-                                if (preReloads <= 1) {
-                                    location.reload();
-                                }
+                    function hasUnobscuredMountedPlayer(servers) {
+                        if (!hasDirectPlayerMounted()) return false;
+                        if (!servers || servers.length === 0) return true;
+                        var v = document.querySelector('video');
+                        if (v && (v.readyState >= 1 || v.currentSrc || v.src)) {
+                            try {
+                                var vr = v.getBoundingClientRect();
+                                if (vr && vr.width > 120 && vr.height > 80) return true;
+                            } catch (e) {
+                                return true;
                             }
-                        } else if (elapsed >= 45000) {
-                            notifyUnavailable();
                         }
+                        var iframes = document.querySelectorAll('iframe');
+                        for (var i = 0; i < iframes.length; i++) {
+                            var fr = iframes[i];
+                            var s = (fr.getAttribute('src') || '').toLowerCase();
+                            if (
+                                !s ||
+                                s.indexOf('cloudflare') !== -1 ||
+                                s.indexOf('turnstile') !== -1 ||
+                                s.indexOf('hcaptcha') !== -1 ||
+                                s.indexOf('recaptcha') !== -1 ||
+                                s.indexOf('about:blank') !== -1
+                            ) {
+                                continue;
+                            }
+                            try {
+                                var r = fr.getBoundingClientRect();
+                                if (!r || r.width < 160 || r.height < 100) continue;
+                                var cx = r.left + r.width * 0.5;
+                                var cy = r.top + r.height * 0.5;
+                                var coveredByServer = false;
+                                for (var j = 0; j < servers.length; j++) {
+                                    var sr = servers[j].el.getBoundingClientRect();
+                                    if (sr && cx >= sr.left && cx <= sr.right && cy >= sr.top && cy <= sr.bottom) {
+                                        coveredByServer = true;
+                                        break;
+                                    }
+                                }
+                                if (!coveredByServer) return true;
+                            } catch (e) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+
+                    function findNextUntriedServer(servers, excludeKey) {
+                        if (!servers || !servers.length) return null;
+                        var triedList = getTriedServers();
+                        for (var i = 0; i < servers.length; i++) {
+                            var cand = servers[i];
+                            if (excludeKey && cand.key === excludeKey) continue;
+                            if (triedList.indexOf(cand.key) === -1) {
+                                return cand;
+                            }
+                        }
+                        return null;
                     }
 
                     function runControlAutomationTick() {
@@ -1734,14 +1852,25 @@ object Canal2Automation {
                         var servers = findServerCandidates(nodes);
                         var tried = getTriedServers();
                         var iframeMounted = hasDirectPlayerMounted();
+                        var playerReady = hasUnobscuredMountedPlayer(servers);
+                        var hasErr = hasPlayerErrorBanner() || !!window.__lfSubframeError;
 
-                        // Only treat embedded player as active once the server selection mural is gone (servers.length === 0)
-                        if (iframeMounted && servers.length === 0 && !hasPlayerErrorBanner() && !window.__lfSubframeError) {
+                        if (playerReady && !hasErr) {
                             window.__lfPlaybackConfirmed = true;
                             if (!playerMountedAt) {
                                 playerMountedAt = Date.now();
                                 centerTapAttempts = 0;
                                 lastCenterTapAt = 0;
+                            }
+                            if (!activeServerKey && servers.length > 0) {
+                                var detectedActive = null;
+                                for (var da = 0; da < servers.length; da++) {
+                                    if (isActiveEl(servers[da].el)) {
+                                        detectedActive = servers[da].key;
+                                        break;
+                                    }
+                                }
+                                activeServerKey = detectedActive || servers[0].key;
                             }
                             if (!isExtractorMode()) {
                                 clearTriedServers();
@@ -1770,6 +1899,21 @@ object Canal2Automation {
                                     triggerBackToServerList(backBtn);
                                     return;
                                 }
+                                var persistentNext = findNextUntriedServer(servers, activeServerKey);
+                                if (persistentNext) {
+                                    serverSwitchCount += 1;
+                                    addTriedServer(activeServerKey);
+                                    activeServerKey = persistentNext.key;
+                                    serverClickedAt = Date.now();
+                                    serverJsBackupAttempted = false;
+                                    playerMountedAt = 0;
+                                    centerTapAttempts = 0;
+                                    subframePlayingConfirmed = false;
+                                    window.__lfSubframeError = false;
+                                    window.__lfPlaybackConfirmed = false;
+                                    triggerNativeTapOrClick(persistentNext.el, true);
+                                    return;
+                                }
                             }
 
                             // If the player video is actively playing (e.g. encrypted MSE/blob stream) or player stayed healthy
@@ -1782,10 +1926,10 @@ object Canal2Automation {
                             return;
                         }
 
-                        if (activeServerKey && !window.__lfPlaybackConfirmed) {
+                        if (activeServerKey && (!window.__lfPlaybackConfirmed || hasErr)) {
                             var elapsed = Date.now() - serverClickedAt;
 
-                            if (!iframeMounted && !serverJsBackupAttempted && elapsed > 450) {
+                            if (!playerReady && !hasErr && !serverJsBackupAttempted && elapsed > 450) {
                                 for (var sIdx = 0; sIdx < servers.length; sIdx++) {
                                     if (servers[sIdx].key === activeServerKey) {
                                         serverJsBackupAttempted = true;
@@ -1795,14 +1939,16 @@ object Canal2Automation {
                                 }
                             }
 
-                            var failedToMountAnyPlayer = (!iframeMounted || servers.length > 0) && (elapsed > 9500);
-                            if (hasPlayerErrorBanner() || window.__lfSubframeError || failedToMountAnyPlayer) {
-                                addTriedServer(activeServerKey);
+                            var failedToMountAnyPlayer = !playerReady && (elapsed > 9500);
+                            if (hasErr || failedToMountAnyPlayer) {
+                                var failedKey = activeServerKey;
+                                addTriedServer(failedKey);
                                 activeServerKey = null;
                                 serverJsBackupAttempted = false;
                                 playerMountedAt = 0;
                                 centerTapAttempts = 0;
                                 subframePlayingConfirmed = false;
+                                window.__lfPlaybackConfirmed = false;
                                 window.__lfSubframeError = false;
                                 var backBtn2 = findBackButton(nodes);
                                 if (backBtn2 && serverSwitchCount < 4) {
@@ -1811,7 +1957,14 @@ object Canal2Automation {
                                     return;
                                 }
                                 var freshServers = findServerCandidates(nodes);
-                                var hasMore = freshServers.some(function(s) { return getTriedServers().indexOf(s.key) === -1; });
+                                var nextFresh = findNextUntriedServer(freshServers, failedKey);
+                                if (nextFresh && serverSwitchCount < 4) {
+                                    serverSwitchCount += 1;
+                                    activeServerKey = nextFresh.key;
+                                    serverClickedAt = Date.now();
+                                    triggerNativeTapOrClick(nextFresh.el, true);
+                                    return;
+                                }
                                 if (freshServers.length === 0) {
                                     if (getTriedServers().length < 2) {
                                         location.reload();
@@ -1821,7 +1974,7 @@ object Canal2Automation {
                                         notifyUnavailable();
                                         return;
                                     }
-                                } else if (!hasMore && !hasDirectPlayerMounted()) {
+                                } else if (!nextFresh && !hasDirectPlayerMounted()) {
                                     notifyUnavailable();
                                     return;
                                 }
@@ -1829,13 +1982,7 @@ object Canal2Automation {
                         }
 
                         if (!activeServerKey && servers.length > 0) {
-                            var nextServer = null;
-                            for (var k = 0; k < servers.length; k++) {
-                                if (tried.indexOf(servers[k].key) === -1) {
-                                    nextServer = servers[k];
-                                    break;
-                                }
-                            }
+                            var nextServer = findNextUntriedServer(servers, null);
                             if (!nextServer) {
                                 if (!hasDirectPlayerMounted()) {
                                     notifyUnavailable();
@@ -1848,6 +1995,7 @@ object Canal2Automation {
                             playerMountedAt = 0;
                             centerTapAttempts = 0;
                             subframePlayingConfirmed = false;
+                            window.__lfPlaybackConfirmed = false;
                             window.__lfSubframeError = false;
                             triggerNativeTapOrClick(nextServer.el, true);
                             return;

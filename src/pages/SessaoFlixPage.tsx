@@ -1552,10 +1552,10 @@ export const SessaoFlixPage: React.FC = () => {
       } catch {}
       nativeRoomCanal2ActiveRef.current = false;
       setNativeCapturedStream(null);
-      setNativeInteractiveOverlay('none');
 
       if (allowFreshRetryFromPlaybackError && !nativeCacheRetriedRef.current) {
         nativeCacheRetriedRef.current = true;
+        setNativeInteractiveOverlay('none');
         if (targetInfo?.url) {
           try {
             window.LoveFlixNative?.invalidateNativeChannelCache?.(
@@ -1569,7 +1569,32 @@ export const SessaoFlixPage: React.FC = () => {
         return;
       }
 
+      if (
+        allowFreshRetryFromPlaybackError &&
+        targetInfo?.url &&
+        typeof window.LoveFlixNative?.openNativeFallbackPlayer === 'function'
+      ) {
+        const bounds = computeNormalizedElementBounds(videoStageRef.current, {
+          visible: !isParticipantsOpenRef.current,
+          showFloatingControls: isStageFullscreenRef.current,
+        });
+        nativeRoomCanal2ActiveRef.current = true;
+        try {
+          window.LoveFlixNative.openNativeFallbackPlayer(
+            targetInfo.channel,
+            targetInfo.url,
+            preferredAudio,
+            effectiveIsPlayingIntroRef.current,
+            JSON.stringify(bounds)
+          );
+          setNativeInteractiveOverlay('fallback');
+          setIframeLoading(false);
+          return;
+        } catch {}
+      }
+
       // Strictly stay on the selected channel; never auto-switch channels
+      setNativeInteractiveOverlay('none');
       setNativeChannelFailed(true);
       setIframeLoading(false);
     };
@@ -1579,7 +1604,7 @@ export const SessaoFlixPage: React.FC = () => {
       !nativeCapturedStream && nativeInteractiveOverlay === 'none'
         ? setTimeout(() => {
             handleRoomNativeFailure(false);
-          }, 42000)
+          }, 55000)
         : null;
 
     const onNativeNoVideoMessage = (ev: MessageEvent) => {
@@ -1614,6 +1639,7 @@ export const SessaoFlixPage: React.FC = () => {
     currentChannel,
     nativeCapturedStream,
     nativeInteractiveOverlay,
+    preferredAudio,
     isStageFullscreen,
     toggleRoomStageFullscreen,
     disconnectExternalRoom,

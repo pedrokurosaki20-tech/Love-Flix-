@@ -523,33 +523,6 @@ class MainActivity : AppCompatActivity() {
                 if (scheme != "http" && scheme != "https") {
                     return true
                 }
-                if (request.isForMainFrame) {
-                    val host = uri.host?.lowercase() ?: return true
-                    val isSuperFlix = host.contains("superflix")
-                    val isStreamBetter = host.contains("streambetter")
-                    val isCloudflare = host.contains("cloudflare") ||
-                        host.contains("turnstile") ||
-                        host.contains("hcaptcha")
-                    val isKnownPlayerMirror = host.contains("plenoflu") ||
-                        host.contains("vaiquecol") ||
-                        host.contains("filemoon") ||
-                        host.contains("vidhide") ||
-                        host.contains("streamwish") ||
-                        host.contains("earnvids") ||
-                        host.contains("mixdrop") ||
-                        host.contains("bembed") ||
-                        host.contains("supercdn") ||
-                        host.contains("player")
-                    val matchesTargetHost = try {
-                        val targetHost = canal2TargetUrl?.let { Uri.parse(it).host?.lowercase() }
-                        !targetHost.isNullOrBlank() && (host == targetHost || host.endsWith(".$targetHost"))
-                    } catch (_: Exception) {
-                        false
-                    }
-                    if (!isSuperFlix && !isStreamBetter && !isCloudflare && !isKnownPlayerMirror && !matchesTargetHost) {
-                        return true
-                    }
-                }
                 return false
             }
 
@@ -627,11 +600,17 @@ class MainActivity : AppCompatActivity() {
             )
             val explicitOrigins = mutableSetOf(
                 "https://love-flix.vercel.app",
+                "https://superflixapi.boats",
                 "https://*.superflixapi.boats",
+                "https://superflixapi.fun",
+                "https://*.superflixapi.fun",
                 "https://*.superflixapi.asia",
                 "https://*.superflixapi.app",
-                "https://*.streambetter.xyz",
-                "https://*.streambetter.lol"
+                "https://streambetter.me",
+                "https://*.streambetter.me",
+                "https://streambetter.lol",
+                "https://*.streambetter.lol",
+                "https://*.streambetter.xyz"
             )
             if (!targetUrl.isNullOrBlank()) {
                 try {
@@ -1005,6 +984,9 @@ class MainActivity : AppCompatActivity() {
                         "(function(){ window.__lfSetAudioPref && window.__lfSetAudioPref($jsAudio); window.__lfSetIntroState && window.__lfSetIntroState($jsFlag); })();",
                         null
                     )
+                    if (canal2UiMode == ExtractorUiMode.CHALLENGE) {
+                        dispatchEventToMainWebView("loveflix:canal2-challenge-visible")
+                    }
                     return@runOnUiThread
                 }
 

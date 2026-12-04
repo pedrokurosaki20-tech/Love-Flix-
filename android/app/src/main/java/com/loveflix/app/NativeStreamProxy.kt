@@ -1297,6 +1297,12 @@ class NativeStreamProxy {
                 }
                 if (!rangeHeader.isNullOrBlank()) {
                     setRequestProperty("Range", rangeHeader)
+                    setRequestProperty("Accept-Encoding", "identity")
+                } else {
+                    val lowTarget = currentUrl.lowercase(Locale.ROOT)
+                    if (lowTarget.contains(".ts") || lowTarget.contains(".m4s") || lowTarget.contains(".mp4") || lowTarget.contains(".webm")) {
+                        setRequestProperty("Accept-Encoding", "identity")
+                    }
                 }
             }
             val code = conn.responseCode
