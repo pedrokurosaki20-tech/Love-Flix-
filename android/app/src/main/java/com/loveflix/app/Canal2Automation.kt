@@ -94,6 +94,9 @@ object Canal2Automation {
                           audioPref: window.__LF_AUDIO_PREF
                         }, '*');
                       } catch (e) {}
+                    } else if (d.type === 'LF_CANAL2_SUBFRAME_PLAYING') {
+                      var sfPlay = document.getElementById('sfFrame');
+                      try { sfPlay && sfPlay.contentWindow && sfPlay.contentWindow.postMessage(d, '*'); } catch (e) {}
                     } else if (d.type === 'LF_CANAL2_VIDEO_ALIVE') {
                       try { window.LoveFlixCanal2Bridge && window.LoveFlixCanal2Bridge.onVideoAlive(); } catch (e) {}
                       var sf = document.getElementById('sfFrame');
@@ -126,7 +129,7 @@ object Canal2Automation {
               <iframe
                 id="sfFrame"
                 src="$safeSrc"
-                referrerpolicy="no-referrer"
+                referrerpolicy="strict-origin-when-cross-origin"
                 scrolling="no"
                 frameborder="0"
                 allow="autoplay *; encrypted-media *; picture-in-picture *; fullscreen *; clipboard-write *; accelerometer *; gyroscope *"
@@ -166,7 +169,18 @@ object Canal2Automation {
                     }
                     window.__lfCanal2Injected = true;
 
-                    var isControlFrame = (window === window.top);
+                    var isTopWrapperChild = false;
+                    try {
+                        if (window !== window.top && window.parent === window.top) {
+                            var anc = window.location && window.location.ancestorOrigins;
+                            if (anc && anc.length === 1 && (anc[0] || '').toLowerCase().indexOf('love-flix.vercel.app') !== -1) {
+                                isTopWrapperChild = true;
+                            } else if (document.referrer && document.referrer.toLowerCase().indexOf('https://love-flix.vercel.app/') === 0) {
+                                isTopWrapperChild = true;
+                            }
+                        }
+                    } catch (e) {}
+                    var isControlFrame = (window === window.top) || isTopWrapperChild;
 
                     window.__LF_AUDIO_PREF = ${JSONObject.quote(safeAudio)};
                     window.__LF_INTRO_PLAYING = $introBool;
@@ -1452,7 +1466,7 @@ object Canal2Automation {
                     function hasExplicitUnavailablePage(nodes) {
                         var txt = ((document.body && document.body.innerText) || '').trim();
                         if (!txt) return false;
-                        if (/acesso\s+restrito[\s\S]*visualiza[cç][aã]o\s+externa/i.test(txt)) {
+                        if (/acesso\s+restrito[\s\S]*visualiza[cç][aã]o\s+externa|este\s+link\s+s[oó]\s+funciona\s+dentro\s+de\s+um\s+iframe/i.test(txt)) {
                             return true;
                         }
                         var hasPlayer = hasDirectPlayerMounted();
@@ -1566,8 +1580,16 @@ object Canal2Automation {
                         unavailableNotified = true;
                         clearTriedServers();
                         clearTurnstileReloadCount();
-                        try { window.LoveFlixCanal2Bridge && window.LoveFlixCanal2Bridge.onUnavailable(); } catch (e) {}
-                        try { window.top.postMessage({ type: 'LF_CANAL2_UNAVAILABLE' }, '*'); } catch (e) {}
+                        var sentNative = false;
+                        try {
+                            if (window.LoveFlixCanal2Bridge && typeof window.LoveFlixCanal2Bridge.onUnavailable === 'function') {
+                                window.LoveFlixCanal2Bridge.onUnavailable();
+                                sentNative = true;
+                            }
+                        } catch (e) {}
+                        if (!sentNative) {
+                            try { window.top.postMessage({ type: 'LF_CANAL2_UNAVAILABLE' }, '*'); } catch (e) {}
+                        }
                     }
 
                     function notifyFallbackReadyOnce() {
@@ -1575,8 +1597,16 @@ object Canal2Automation {
                         fallbackReadySent = true;
                         clearTriedServers();
                         clearTurnstileReloadCount();
-                        try { window.LoveFlixCanal2Bridge && window.LoveFlixCanal2Bridge.onFallbackPlayerReady(); } catch (e) {}
-                        try { window.top.postMessage({ type: 'LF_CANAL2_FALLBACK_READY' }, '*'); } catch (e) {}
+                        var sentNative = false;
+                        try {
+                            if (window.LoveFlixCanal2Bridge && typeof window.LoveFlixCanal2Bridge.onFallbackPlayerReady === 'function') {
+                                window.LoveFlixCanal2Bridge.onFallbackPlayerReady();
+                                sentNative = true;
+                            }
+                        } catch (e) {}
+                        if (!sentNative) {
+                            try { window.top.postMessage({ type: 'LF_CANAL2_FALLBACK_READY' }, '*'); } catch (e) {}
+                        }
                     }
 
                     function triggerExtractorCenterPlayIfNeeded() {

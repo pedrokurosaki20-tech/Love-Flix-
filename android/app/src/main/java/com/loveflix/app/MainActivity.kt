@@ -516,6 +516,9 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 val uri = request?.url ?: return true
                 val raw = uri.toString()
+                if (request.isForMainFrame && !raw.startsWith(Canal2Automation.WRAPPER_PATH_PREFIX) && raw != "about:blank") {
+                    return true
+                }
                 if (AdBlocker.isBlockedUrl(raw, request.isForMainFrame)) {
                     return true
                 }
@@ -730,6 +733,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun loadUrlInEmbedWrapper(
+        url: String,
+        channel: Int,
+        audioPref: String,
+        introPlaying: Boolean
+    ) {
+        canal2WrapperHtml = Canal2Automation.buildEmbedWrapperHtml(url, audioPref, introPlaying)
+        val wrapperUrl = "${Canal2Automation.WRAPPER_PATH_PREFIX}?ch=$channel&t=${System.currentTimeMillis()}"
+        binding.canal2WebView.loadUrl(wrapperUrl)
+    }
+
     private fun stopExtractorWebViewOnly() {
         canal2Active = false
         canal2PrewarmOnly = false
@@ -932,10 +946,9 @@ class MainActivity : AppCompatActivity() {
                 canal2LastEmbedUrl = null
                 canal2AudioPref = safeAudio
                 canal2IntroPlaying = true
-                canal2WrapperHtml = null
                 refreshCanal2DocumentStartScript(url)
                 applyCanal2Bounds("""{"left":0,"top":0,"width":1,"height":1,"visible":true}""")
-                binding.canal2WebView.loadUrl(url)
+                loadUrlInEmbedWrapper(url, safeChannel, safeAudio, true)
             }
         }
 
@@ -1016,11 +1029,9 @@ class MainActivity : AppCompatActivity() {
                 canal2UiMode = ExtractorUiMode.HIDDEN
                 canal2TargetUrl = url
                 canal2LastEmbedUrl = null
-                canal2WrapperHtml = null
                 refreshCanal2DocumentStartScript(url)
                 applyCanal2Bounds(boundsJson)
-                // Load top-level directly (no cross-site iframe wrapper) so Turnstile & 1st-party cookies succeed
-                binding.canal2WebView.loadUrl(url)
+                loadUrlInEmbedWrapper(url, safeChannel, safeAudio, introPlaying)
             }
         }
 
@@ -1047,10 +1058,9 @@ class MainActivity : AppCompatActivity() {
                 canal2LastEmbedUrl = null
                 canal2AudioPref = safeAudio
                 canal2IntroPlaying = introPlaying
-                canal2WrapperHtml = null
                 refreshCanal2DocumentStartScript(url)
                 applyCanal2Bounds(boundsJson)
-                binding.canal2WebView.loadUrl(url)
+                loadUrlInEmbedWrapper(url, safeChannel, safeAudio, introPlaying)
             }
         }
 
