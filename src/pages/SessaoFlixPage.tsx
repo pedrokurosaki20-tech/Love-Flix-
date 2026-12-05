@@ -171,7 +171,7 @@ export const SessaoFlixPage: React.FC = () => {
   const nativeRoomTargetUrlRef = useRef<{ channel: 2 | 3; url: string } | null>(null);
   const nativeWaitIntroSessionRef = useRef<{ sessionId: string; waitIntro: boolean } | null>(null);
   const roomChannelUrlsRef = useRef<{ key: string; urls: { 2?: string; 3?: string } } | null>(null);
-  const nativeCacheRetriedRef = useRef(false);
+  const nativeRetryCountRef = useRef(0);
   const lastIntroContentKeyRef = useRef<string | null>(null);
   const waitIntroStreamKeyRef = useRef<string | null>(null);
   const waitIntroFlagRef = useRef<boolean>(false);
@@ -1339,7 +1339,7 @@ export const SessaoFlixPage: React.FC = () => {
     nativeRoomTargetUrlRef.current = null;
     nativeWaitIntroSessionRef.current = null;
     if (nativeRetryNonce === 0) {
-      nativeCacheRetriedRef.current = false;
+      nativeRetryCountRef.current = 0;
     }
 
     if (!useNativeRoomExtractor || !syncedMedia || resolvingRoomImdb) {
@@ -1535,7 +1535,14 @@ export const SessaoFlixPage: React.FC = () => {
         toggleRoomStageFullscreen();
         return;
       }
+      const closingTarget = nativeRoomTargetUrlRef.current;
       try {
+        if (closingTarget?.url) {
+          window.LoveFlixNative?.clearNativePlaybackFailures?.(
+            closingTarget.channel,
+            closingTarget.url
+          );
+        }
         window.LoveFlixNative?.closeCanal2?.();
         window.LoveFlixNative?.setNativeFullscreen?.(false);
       } catch {}
@@ -1553,17 +1560,25 @@ export const SessaoFlixPage: React.FC = () => {
       nativeRoomCanal2ActiveRef.current = false;
       setNativeCapturedStream(null);
 
-      if (allowFreshRetryFromPlaybackError && !nativeCacheRetriedRef.current) {
-        nativeCacheRetriedRef.current = true;
-        setNativeInteractiveOverlay('none');
-        if (targetInfo?.url) {
-          try {
+      if (allowFreshRetryFromPlaybackError && targetInfo?.url) {
+        try {
+          if (typeof window.LoveFlixNative?.reportNativePlaybackFailed === 'function') {
+            window.LoveFlixNative.reportNativePlaybackFailed(
+              targetInfo.channel,
+              targetInfo.url
+            );
+          } else {
             window.LoveFlixNative?.invalidateNativeChannelCache?.(
               targetInfo.channel,
               targetInfo.url
             );
-          } catch {}
-        }
+          }
+        } catch {}
+      }
+
+      if (allowFreshRetryFromPlaybackError && nativeRetryCountRef.current < 2) {
+        nativeRetryCountRef.current += 1;
+        setNativeInteractiveOverlay('none');
         setIframeLoading(true);
         setNativeRetryNonce((n) => n + 1);
         return;
@@ -1580,6 +1595,8 @@ export const SessaoFlixPage: React.FC = () => {
         });
         nativeRoomCanal2ActiveRef.current = true;
         try {
+          setNativeInteractiveOverlay('none');
+          setIframeLoading(true);
           window.LoveFlixNative.openNativeFallbackPlayer(
             targetInfo.channel,
             targetInfo.url,
@@ -1587,8 +1604,6 @@ export const SessaoFlixPage: React.FC = () => {
             effectiveIsPlayingIntroRef.current,
             JSON.stringify(bounds)
           );
-          setNativeInteractiveOverlay('fallback');
-          setIframeLoading(false);
           return;
         } catch {}
       }
@@ -1604,7 +1619,7 @@ export const SessaoFlixPage: React.FC = () => {
       !nativeCapturedStream && nativeInteractiveOverlay === 'none'
         ? setTimeout(() => {
             handleRoomNativeFailure(false);
-          }, 55000)
+          }, 65000)
         : null;
 
     const onNativeNoVideoMessage = (ev: MessageEvent) => {

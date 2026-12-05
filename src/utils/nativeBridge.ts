@@ -54,6 +54,14 @@ export interface LoveFlixNativeBridge {
     channel: number,
     url: string
   ) => void;
+  reportNativePlaybackFailed?: (
+    channel: number,
+    url: string
+  ) => void;
+  clearNativePlaybackFailures?: (
+    channel: number,
+    url: string
+  ) => void;
   updateCanal2Bounds?: (boundsJson: string) => void;
   setCanal2IntroActive?: (introPlaying: boolean) => void;
   setNativeFullscreen?: (fullscreen: boolean) => void;

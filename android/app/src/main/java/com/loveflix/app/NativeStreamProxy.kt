@@ -9,6 +9,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.FilterInputStream
 import java.io.InputStream
+import java.io.PushbackInputStream
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -78,9 +79,16 @@ class NativeStreamProxy {
         val cachedAtMs: Long
     )
 
+    private data class RejectionRecord(
+        val urls: MutableSet<String> = mutableSetOf(),
+        var serverFailCount: Int = 0,
+        var updatedAtMs: Long = System.currentTimeMillis()
+    )
+
     private val lock = Any()
     @Volatile
     private var activeSession: SessionState? = null
+    private val rejectedByTarget = ConcurrentHashMap<String, RejectionRecord>()
     private val captureCache = object : LinkedHashMap<String, CaptureCacheEntry>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CaptureCacheEntry>?): Boolean {
             return size > 12
@@ -90,6 +98,71 @@ class NativeStreamProxy {
     private fun buildCacheKey(channel: Int, targetUrl: String, audioPref: String): String {
         val safeAudio = if (audioPref == "original") "original" else "pt"
         return "$channel|$targetUrl|$safeAudio"
+    }
+
+    private fun buildRejectionKey(channel: Int, targetUrl: String): String = "$channel|$targetUrl"
+
+    fun reportPlaybackFailure(channel: Int, targetUrl: String, failedStreamUrl: String?) {
+        if (targetUrl.isBlank()) return
+        invalidateCache(channel, targetUrl)
+        val key = buildRejectionKey(channel, targetUrl)
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val existing = rejectedByTarget[key]
+            val rec = if (existing == null || (now - existing.updatedAtMs) > CACHE_TTL_MS) {
+                RejectionRecord()
+            } else {
+                existing
+            }
+            if (!failedStreamUrl.isNullOrBlank()) {
+                rec.urls.add(failedStreamUrl)
+            }
+            rec.serverFailCount = minOf(rec.serverFailCount + 1, 5)
+            rec.updatedAtMs = now
+            rejectedByTarget[key] = rec
+        }
+    }
+
+    fun getRejectedServerCount(channel: Int, targetUrl: String?): Int {
+        if (targetUrl.isNullOrBlank()) return 0
+        val key = buildRejectionKey(channel, targetUrl)
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val rec = rejectedByTarget[key] ?: return 0
+            if ((now - rec.updatedAtMs) > CACHE_TTL_MS) {
+                rejectedByTarget.remove(key)
+                return 0
+            }
+            return rec.serverFailCount
+        }
+    }
+
+    fun clearRejectionState(channel: Int, targetUrl: String?) {
+        if (targetUrl.isNullOrBlank()) return
+        val key = buildRejectionKey(channel, targetUrl)
+        synchronized(lock) {
+            rejectedByTarget.remove(key)
+        }
+    }
+
+    private fun isUrlRejectedForTarget(channel: Int, targetUrl: String, url: String): Boolean {
+        if (targetUrl.isBlank() || url.isBlank()) return false
+        val key = buildRejectionKey(channel, targetUrl)
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val rec = rejectedByTarget[key] ?: return false
+            if ((now - rec.updatedAtMs) > CACHE_TTL_MS) {
+                rejectedByTarget.remove(key)
+                return false
+            }
+            return rec.urls.contains(url)
+        }
+    }
+
+    fun getSessionCapturedUrl(sid: String?): String? {
+        val cur = activeSession ?: return null
+        if (sid.isNullOrBlank() || cur.sessionId != sid) return null
+        return cur.capturedUrl
     }
 
     fun startSession(
@@ -128,6 +201,14 @@ class NativeStreamProxy {
                 return null
             }
             entry = found
+        }
+        if (isUrlRejectedForTarget(channel, targetUrl, entry.streamUrl)) {
+            return null
+        }
+        synchronized(lock) {
+            if (activeSession !== session || session.sessionId != sid || !session.capturedUrl.isNullOrBlank()) {
+                return null
+            }
             for (sub in entry.subtitles) {
                 if (session.subtitleUrlSet.add(sub.rawUrl)) {
                     val encoded = URLEncoder.encode(sub.rawUrl, "UTF-8")
@@ -245,6 +326,7 @@ class NativeStreamProxy {
         val session = activeSession ?: return null
         if (session.sessionId != sid) return null
         if (!session.capturedUrl.isNullOrBlank()) return null
+        if (isUrlRejectedForTarget(session.channel, session.targetUrl, candidateUrl)) return null
 
         if (!isLikelyStreamCandidate(candidateUrl, hintKind)) return null
 
@@ -324,57 +406,74 @@ class NativeStreamProxy {
 
         var strippedBumper = false
         var finalManifestText = cleaned
-        val isMaster = text.contains("#EXT-X-STREAM-INF")
+        val isMaster = cleaned.contains("#EXT-X-STREAM-INF")
         if (isMaster) {
-            if (!hasAnyVideoVariant(text)) {
+            if (!hasAnyVideoVariant(cleaned)) {
                 return null
             }
-            val firstVariantUrl = findFirstVideoVariantUrl(text, resolvedUrl)
+            val firstVariantUrl = findFirstVideoVariantUrl(cleaned, resolvedUrl)
             if (!firstVariantUrl.isNullOrBlank() && isSafeExternalHttpUrl(firstVariantUrl)) {
-                var rejectedAsBumper = false
+                var rejectedVariant = false
                 try {
-                    val variantConn = openUpstreamConnection(
+                    val variantConn = openConnectionWithHeaderFallback(
                         firstVariantUrl,
                         headers,
-                        resolveCookieHeader(firstVariantUrl, cookieHeader),
+                        resolveCookieHeader(firstVariantUrl, cookieHeader, embedReferer),
                         rangeHeader = null,
-                        timeoutMs = 4500
+                        timeoutMs = 5000,
+                        embedReferer = embedReferer
                     )
                     try {
                         val vStatus = variantConn.responseCode
                         if (vStatus in 200..299) {
                             val vBytes = readBoundedBytes(variantConn.inputStream, 2 * 1024 * 1024)
-                            val vText = vBytes?.toString(Charsets.UTF_8) ?: ""
-                            if (vText.trimStart().startsWith("#EXTM3U") && !vText.contains("#EXT-X-STREAM-INF")) {
+                            val vText = stripUtf8Bom(vBytes?.toString(Charsets.UTF_8) ?: "")
+                            if (vText.startsWith("#EXTM3U") && !vText.contains("#EXT-X-STREAM-INF")) {
                                 val vIsVod = vText.contains("#EXT-X-ENDLIST")
                                 val vAnalysis = analyzeMediaPlaylist(vText)
                                 if (vIsVod && vAnalysis.totalDurationSec in 0.1..89.9) {
-                                    rejectedAsBumper = true
-                                } else if (vAnalysis.bumperTrimmedText != null) {
-                                    strippedBumper = true
+                                    rejectedVariant = true
+                                } else {
+                                    val checkPlaylist = vAnalysis.bumperTrimmedText ?: vText
+                                    if (vAnalysis.bumperTrimmedText != null) {
+                                        strippedBumper = true
+                                    }
+                                    val effectiveVariantUrl = variantConn.url?.toString() ?: firstVariantUrl
+                                    val (segUrl, keyUrl) = findFirstSegmentAndKeyUrl(checkPlaylist, effectiveVariantUrl)
+                                    if (!segUrl.isNullOrBlank() && !probeFirstSegmentHealthy(segUrl, keyUrl, headers, cookieHeader, embedReferer)) {
+                                        rejectedVariant = true
+                                    }
                                 }
+                            } else if (!vText.startsWith("#EXTM3U")) {
+                                rejectedVariant = true
                             }
+                        } else if (vStatus >= 400) {
+                            rejectedVariant = true
                         }
                     } finally {
                         variantConn.disconnect()
                     }
                 } catch (_: Exception) {
-                    // Keep valid master manifest; subresource proxy retries alternative header strategies
+                    // Transient network failure; keep master manifest only if variant wasn't explicitly invalid
                 }
-                if (rejectedAsBumper) return null
+                if (rejectedVariant) return null
             }
         } else {
-            if (looksLikeAudioOnlyMediaPlaylist(resolvedUrl, text)) {
+            if (looksLikeAudioOnlyMediaPlaylist(resolvedUrl, cleaned)) {
                 return null
             }
-            val isVod = text.contains("#EXT-X-ENDLIST")
-            val analysis = analyzeMediaPlaylist(text)
+            val isVod = cleaned.contains("#EXT-X-ENDLIST")
+            val analysis = analyzeMediaPlaylist(cleaned)
             if (isVod && analysis.totalDurationSec in 0.1..89.9) {
                 return null
             }
             if (analysis.bumperTrimmedText != null) {
                 finalManifestText = analysis.bumperTrimmedText
                 strippedBumper = true
+            }
+            val (segUrl, keyUrl) = findFirstSegmentAndKeyUrl(finalManifestText, resolvedUrl)
+            if (!segUrl.isNullOrBlank() && !probeFirstSegmentHealthy(segUrl, keyUrl, headers, cookieHeader, embedReferer)) {
+                return null
             }
         }
 
@@ -389,6 +488,128 @@ class NativeStreamProxy {
             prefetchedManifest = finalManifestText,
             bumperStripped = strippedBumper
         )
+    }
+
+    private fun findFirstSegmentAndKeyUrl(mediaText: String, baseUrl: String): Pair<String?, String?> {
+        val lines = mediaText.split(Regex("\\r?\\n"))
+        var keyUrl: String? = null
+        var mapUrl: String? = null
+        var segUrl: String? = null
+        var expectSegmentUri = false
+        for (raw in lines) {
+            val t = raw.trim()
+            if (t.isEmpty()) continue
+            if (t.startsWith("#")) {
+                if (keyUrl == null && t.startsWith("#EXT-X-KEY:") && t.uppercase(Locale.ROOT).contains("METHOD=AES-128")) {
+                    val m = URI_ATTR_PATTERN.matcher(t)
+                    if (m.find()) {
+                        val rel = m.group(1) ?: ""
+                        if (rel.isNotBlank()) keyUrl = resolveUrl(baseUrl, rel)
+                    }
+                } else if (mapUrl == null && t.startsWith("#EXT-X-MAP:")) {
+                    val m = URI_ATTR_PATTERN.matcher(t)
+                    if (m.find()) {
+                        val rel = m.group(1) ?: ""
+                        if (rel.isNotBlank()) mapUrl = resolveUrl(baseUrl, rel)
+                    }
+                } else if (t.startsWith("#EXTINF:")) {
+                    expectSegmentUri = true
+                }
+                continue
+            }
+            if (expectSegmentUri || segUrl == null) {
+                segUrl = resolveUrl(baseUrl, t)
+                break
+            }
+        }
+        return Pair(segUrl ?: mapUrl, keyUrl)
+    }
+
+    private fun probeFirstSegmentHealthy(
+        segUrl: String,
+        keyUrl: String?,
+        headers: Map<String, String>,
+        cookieHeader: String,
+        embedReferer: String?
+    ): Boolean {
+        if (!keyUrl.isNullOrBlank() && isSafeExternalHttpUrl(keyUrl)) {
+            try {
+                val keyConn = openConnectionWithHeaderFallback(
+                    keyUrl,
+                    headers,
+                    resolveCookieHeader(keyUrl, cookieHeader, embedReferer),
+                    rangeHeader = null,
+                    timeoutMs = 4500,
+                    embedReferer = embedReferer,
+                    forceIdentityEncoding = true
+                )
+                try {
+                    val ks = keyConn.responseCode
+                    if (ks !in 200..299) return false
+                    val kBytes = readUpToBytes(keyConn.inputStream, 256)
+                    if (kBytes.isEmpty()) return false
+                    val kHead = kBytes.toString(Charsets.UTF_8).trimStart().lowercase(Locale.ROOT)
+                    if (kHead.startsWith("<html") || kHead.startsWith("<!doctype") || kHead.startsWith("<script") || kHead.startsWith("{\"error")) {
+                        return false
+                    }
+                } finally {
+                    keyConn.disconnect()
+                }
+            } catch (_: Exception) {
+                return false
+            }
+        }
+
+        if (!isSafeExternalHttpUrl(segUrl)) return false
+        return try {
+            val segConn = openConnectionWithHeaderFallback(
+                segUrl,
+                headers,
+                resolveCookieHeader(segUrl, cookieHeader, embedReferer),
+                rangeHeader = "bytes=0-4095",
+                timeoutMs = 5000,
+                embedReferer = embedReferer,
+                forceIdentityEncoding = true
+            )
+            try {
+                val ss = segConn.responseCode
+                if (ss !in 200..299 && ss != 206) return false
+                val headBytes = readUpToBytes(segConn.inputStream, 1024)
+                if (headBytes.size < 4) return false
+                val headStr = String(headBytes, 0, minOf(headBytes.size, 256), Charsets.UTF_8)
+                    .trimStart()
+                    .lowercase(Locale.ROOT)
+                if (
+                    headStr.startsWith("<html") ||
+                    headStr.startsWith("<!doctype") ||
+                    headStr.startsWith("<script") ||
+                    headStr.startsWith("<head") ||
+                    headStr.startsWith("<?xml") ||
+                    headStr.startsWith("{\"error") ||
+                    headStr.startsWith("{\"message") ||
+                    headStr.startsWith("\"error\"")
+                ) {
+                    return false
+                }
+                true
+            } finally {
+                segConn.disconnect()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun readUpToBytes(input: InputStream?, maxBytes: Int): ByteArray {
+        if (input == null) return ByteArray(0)
+        val out = ByteArray(maxBytes)
+        var offset = 0
+        while (offset < maxBytes) {
+            val n = input.read(out, offset, maxBytes - offset)
+            if (n <= 0) break
+            offset += n
+        }
+        return if (offset == maxBytes) out else out.copyOf(offset)
     }
 
     private fun originOfUrl(rawUrl: String?): String? {
@@ -810,9 +1031,21 @@ class NativeStreamProxy {
                 )
             }
 
+            val respEncoding = conn.contentEncoding?.lowercase(Locale.ROOT)
+            val isIdentityBody = respEncoding.isNullOrBlank() || respEncoding == "identity"
+
+            var bodyStream: InputStream = conn.inputStream
+            var strippedFakePrefix = false
+            if (kind == "segment" && isIdentityBody) {
+                val (unwrappedStream, wasTrimmed) = unwrapDisguisedSegmentStream(bodyStream)
+                bodyStream = unwrappedStream
+                strippedFakePrefix = wasTrimmed
+            }
+
             val isDisguisedCt = ct.startsWith("image/") || ct.startsWith("font/") || ct.startsWith("text/") || ct.contains("octet-stream")
             val mime = when {
                 kind == "key" -> "application/octet-stream"
+                strippedFakePrefix -> if (targetPath.endsWith(".m4s")) "video/iso.segment" else "video/mp2t"
                 ct.contains("mp4") -> "video/mp4"
                 ct.contains("mpegurl") -> "application/vnd.apple.mpegurl"
                 targetPath.endsWith(".m4s") -> "video/iso.segment"
@@ -822,27 +1055,87 @@ class NativeStreamProxy {
                 ct.isNotBlank() -> ct.substringBefore(";").trim()
                 else -> "video/mp2t"
             }
-            val respEncoding = conn.contentEncoding?.lowercase(Locale.ROOT)
-            val isIdentityBody = respEncoding.isNullOrBlank() || respEncoding == "identity"
+
             val respHeaders = corsHeaders().apply {
-                put("Accept-Ranges", "bytes")
-                conn.getHeaderField("Content-Range")?.let { put("Content-Range", it) }
-                val len = conn.contentLengthLong
-                if (len > 0 && isIdentityBody) put("Content-Length", len.toString())
+                if (!strippedFakePrefix) {
+                    put("Accept-Ranges", "bytes")
+                    conn.getHeaderField("Content-Range")?.let { put("Content-Range", it) }
+                    val len = conn.contentLengthLong
+                    if (len > 0 && isIdentityBody) put("Content-Length", len.toString())
+                }
                 put("Cache-Control", if (status == 206) "no-store" else "public, max-age=300")
             }
-            val reason = if (status == 206) "Partial Content" else "OK"
+            val reason = if (status == 206 && !strippedFakePrefix) "Partial Content" else "OK"
+            val finalStatus = if (strippedFakePrefix && status == 206) 200 else status
             WebResourceResponse(
                 mime,
                 null,
-                status,
+                finalStatus,
                 reason,
                 respHeaders,
-                ConnectionClosingInputStream(conn.inputStream, conn)
+                ConnectionClosingInputStream(bodyStream, conn)
             )
         } catch (_: Exception) {
             errorResponse(502, "Proxy failure")
         }
+    }
+
+    private fun unwrapDisguisedSegmentStream(raw: InputStream): Pair<InputStream, Boolean> {
+        val pb = PushbackInputStream(raw, 512)
+        val buf = ByteArray(512)
+        var filled = 0
+        while (filled < buf.size) {
+            val n = pb.read(buf, filled, buf.size - filled)
+            if (n <= 0) break
+            filled += n
+        }
+        if (filled <= 0) return Pair(pb, false)
+
+        val trimOffset = findDisguisedSegmentPayloadOffset(buf, filled)
+        return if (trimOffset > 0 && trimOffset < filled) {
+            pb.unread(buf, trimOffset, filled - trimOffset)
+            Pair(pb, true)
+        } else {
+            pb.unread(buf, 0, filled)
+            Pair(pb, false)
+        }
+    }
+
+    private fun findDisguisedSegmentPayloadOffset(buf: ByteArray, len: Int): Int {
+        if (len < 16) return 0
+        val b0 = buf[0].toInt() and 0xFF
+        val b1 = buf[1].toInt() and 0xFF
+        val b2 = buf[2].toInt() and 0xFF
+        val b3 = buf[3].toInt() and 0xFF
+        val isPng = b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47
+        val isGif = b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38
+        val isJpeg = b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF
+        val isBmp = b0 == 0x42 && b1 == 0x4D
+        val isRiff = b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46
+        if (!isPng && !isGif && !isJpeg && !isBmp && !isRiff) return 0
+
+        // Search for MPEG-TS 188-byte periodic sync byte 0x47
+        val tsLimit = len - 189
+        if (tsLimit >= 4) {
+            for (i in 4..tsLimit) {
+                if (buf[i] == 0x47.toByte() && buf[i + 188] == 0x47.toByte()) {
+                    return i
+                }
+            }
+        }
+        // Fallback: search for ISO BMFF fMP4 box ('ftyp', 'styp', 'moof')
+        val mp4Limit = len - 8
+        if (mp4Limit >= 8) {
+            for (i in 8..mp4Limit) {
+                val isFtyp = buf[i] == 0x66.toByte() && buf[i + 1] == 0x74.toByte() && buf[i + 2] == 0x79.toByte() && buf[i + 3] == 0x70.toByte()
+                val isStyp = buf[i] == 0x73.toByte() && buf[i + 1] == 0x74.toByte() && buf[i + 2] == 0x79.toByte() && buf[i + 3] == 0x70.toByte()
+                val isMoof = buf[i] == 0x6D.toByte() && buf[i + 1] == 0x6F.toByte() && buf[i + 2] == 0x6F.toByte() && buf[i + 3] == 0x66.toByte()
+                if (isFtyp || isStyp || isMoof) {
+                    return i - 4
+                }
+            }
+        }
+        return 0
     }
 
     private fun serveDirectMedia(session: SessionState, request: WebResourceRequest): WebResourceResponse {

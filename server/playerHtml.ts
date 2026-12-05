@@ -1452,7 +1452,7 @@ export function renderDirectVideoHtml(
           !gatePaused &&
           !video.paused &&
           video.readyState >= 2 &&
-          (video.currentTime || 0) >= 1.5
+          (video.currentTime || 0) >= Math.max(1.5, getEffectiveTrimStart() + 1.5)
         ) {
           if (!nativeNoVideoTimer) {
             nativeNoVideoTimer = setTimeout(() => {
@@ -1467,7 +1467,7 @@ export function renderDirectVideoHtml(
               ) {
                 triggerNativeNoVideoFallback();
               }
-            }, 7000);
+            }, 11000);
           }
         } else {
           cancelNativeNoVideoWatchdog();
@@ -1869,12 +1869,15 @@ export function renderDirectVideoHtml(
         hls.on(window.Hls.Events.ERROR, (_ev, data) => {
           if (!data || !data.fatal) return;
           fatalRecoverAttempts += 1;
-          if (fatalRecoverAttempts <= 2) {
+          if (fatalRecoverAttempts <= 4) {
             if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
               hls.startLoad();
               return;
             }
             if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+              if (fatalRecoverAttempts >= 2 && typeof hls.swapAudioCodec === 'function') {
+                try { hls.swapAudioCodec(); } catch {}
+              }
               hls.recoverMediaError();
               return;
             }

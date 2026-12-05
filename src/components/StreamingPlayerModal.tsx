@@ -107,7 +107,7 @@ export const StreamingPlayerModal: React.FC = () => {
   const nativeWaitIntroSessionRef = useRef<{ sessionId: string; waitIntro: boolean } | null>(null);
   const modalChannelUrlsRef = useRef<{ 2?: string; 3?: string }>({});
   const activeChannelUrlsRef = useRef<{ key: string; urls: { 2?: string; 3?: string } } | null>(null);
-  const nativeCacheRetriedRef = useRef(false);
+  const nativeRetryCountRef = useRef(0);
   const isNativeFullscreenRef = useRef(false);
   isNativeFullscreenRef.current = isNativeFullscreen;
 
@@ -840,7 +840,14 @@ export const StreamingPlayerModal: React.FC = () => {
         // ignore
       }
     }
+    const closingTarget = nativeTargetUrlRef.current;
     try {
+      if (closingTarget?.url) {
+        window.LoveFlixNative?.clearNativePlaybackFailures?.(
+          closingTarget.channel,
+          closingTarget.url
+        );
+      }
       window.LoveFlixNative?.closeCanal2?.();
       window.LoveFlixNative?.setNativeFullscreen?.(false);
     } catch {}
@@ -886,7 +893,7 @@ export const StreamingPlayerModal: React.FC = () => {
     nativeTargetUrlRef.current = null;
     nativeWaitIntroSessionRef.current = null;
     if (nativeRetryNonce === 0) {
-      nativeCacheRetriedRef.current = false;
+      nativeRetryCountRef.current = 0;
     }
 
     if (!useNativeExtractor || !activePlayer || resolvingActiveImdb) {
@@ -1084,17 +1091,25 @@ export const StreamingPlayerModal: React.FC = () => {
       nativeCanal2ActiveKeyRef.current = null;
       setNativeCapturedStream(null);
 
-      if (allowFreshRetryFromPlaybackError && !nativeCacheRetriedRef.current) {
-        nativeCacheRetriedRef.current = true;
-        setNativeInteractiveOverlay('none');
-        if (targetInfo?.url) {
-          try {
+      if (allowFreshRetryFromPlaybackError && targetInfo?.url) {
+        try {
+          if (typeof window.LoveFlixNative?.reportNativePlaybackFailed === 'function') {
+            window.LoveFlixNative.reportNativePlaybackFailed(
+              targetInfo.channel,
+              targetInfo.url
+            );
+          } else {
             window.LoveFlixNative?.invalidateNativeChannelCache?.(
               targetInfo.channel,
               targetInfo.url
             );
-          } catch {}
-        }
+          }
+        } catch {}
+      }
+
+      if (allowFreshRetryFromPlaybackError && nativeRetryCountRef.current < 2) {
+        nativeRetryCountRef.current += 1;
+        setNativeInteractiveOverlay('none');
         setIframeLoading(true);
         setNativeRetryNonce((n) => n + 1);
         return;
@@ -1111,6 +1126,8 @@ export const StreamingPlayerModal: React.FC = () => {
         });
         nativeCanal2ActiveKeyRef.current = `fallback-${targetInfo.channel}-${targetInfo.url}`;
         try {
+          setNativeInteractiveOverlay('none');
+          setIframeLoading(true);
           window.LoveFlixNative.openNativeFallbackPlayer(
             targetInfo.channel,
             targetInfo.url,
@@ -1118,8 +1135,6 @@ export const StreamingPlayerModal: React.FC = () => {
             effectiveIsPlayingIntroRef.current,
             JSON.stringify(bounds)
           );
-          setNativeInteractiveOverlay('fallback');
-          setIframeLoading(false);
           return;
         } catch {}
       }
@@ -1136,7 +1151,7 @@ export const StreamingPlayerModal: React.FC = () => {
       !nativeCapturedStream && nativeInteractiveOverlay === 'none'
         ? setTimeout(() => {
             handleNativeFailure(false);
-          }, 55000)
+          }, 65000)
         : null;
 
     const onNativeNoVideoMessage = (ev: MessageEvent) => {
@@ -1180,6 +1195,7 @@ export const StreamingPlayerModal: React.FC = () => {
     return () => {
       try {
         window.LoveFlixNative?.closeCanal2?.();
+        window.LoveFlixNative?.setNativeFullscreen?.(false);
       } catch {}
     };
   }, []);

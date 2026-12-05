@@ -89,6 +89,8 @@ class MainActivity : AppCompatActivity() {
     private var canal2TargetUrl: String? = null
     @Volatile
     private var canal2LastEmbedUrl: String? = null
+    @Volatile
+    private var canal2LastCommittedStreamUrl: String? = null
     private var canal2LastBoundsJson = "{}"
     private var canal2DocStartScript: ScriptHandler? = null
     @Volatile
@@ -767,15 +769,10 @@ class MainActivity : AppCompatActivity() {
     private fun closeCanal2Native() {
         nativeStreamProxy.clearSession()
         canal2StreamSessionId = null
+        canal2LastCommittedStreamUrl = null
         canal2IntroPlaying = false
         canal2PrewarmOnly = false
         stopExtractorWebViewOnly()
-        if (canal2NativeFullscreen) {
-            canal2NativeFullscreen = false
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            configureSystemBars(fullscreen = false)
-            binding.canal2FullscreenBtn.text = "Tela cheia"
-        }
         binding.canal2Container.passThroughTouches = false
     }
 
@@ -874,6 +871,7 @@ class MainActivity : AppCompatActivity() {
                 prefetchedManifestText
             )
                 ?: return@execute
+            val committedUrl = nativeStreamProxy.getSessionCapturedUrl(result.sessionId)
             runOnUiThread {
                 if (!canal2Active || canal2StreamSessionId != result.sessionId) {
                     return@runOnUiThread
@@ -881,6 +879,7 @@ class MainActivity : AppCompatActivity() {
                 val wasPrewarmOnly = canal2PrewarmOnly
                 stopExtractorWebViewOnly()
                 if (!wasPrewarmOnly) {
+                    canal2LastCommittedStreamUrl = committedUrl
                     dispatchNativeStreamReady(result)
                 }
             }
@@ -968,6 +967,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun reportNativePlaybackFailed(channel: Int, url: String) {
+            val safeChannel = if (channel == 3) 3 else 2
+            val failedUrl = canal2LastCommittedStreamUrl
+            canal2LastCommittedStreamUrl = null
+            nativeStreamProxy.reportPlaybackFailure(safeChannel, url, failedUrl)
+        }
+
+        @JavascriptInterface
+        fun clearNativePlaybackFailures(channel: Int, url: String) {
+            val safeChannel = if (channel == 3) 3 else 2
+            nativeStreamProxy.clearRejectionState(safeChannel, url)
+        }
+
+        @JavascriptInterface
         fun openNativeChannel(
             channel: Int,
             url: String,
@@ -1014,8 +1027,10 @@ class MainActivity : AppCompatActivity() {
                 // Check 6-minute warm capture cache for instant playback
                 val cached = nativeStreamProxy.tryRestoreCachedCapture(sid, safeChannel, url, safeAudio)
                 if (cached != null) {
+                    val committedUrl = nativeStreamProxy.getSessionCapturedUrl(sid)
                     stopExtractorWebViewOnly()
                     canal2StreamSessionId = sid
+                    canal2LastCommittedStreamUrl = committedUrl
                     binding.webView.postDelayed({
                         if (canal2StreamSessionId == sid) {
                             dispatchNativeStreamReady(cached)
@@ -1029,6 +1044,7 @@ class MainActivity : AppCompatActivity() {
                 canal2UiMode = ExtractorUiMode.HIDDEN
                 canal2TargetUrl = url
                 canal2LastEmbedUrl = null
+                canal2LastCommittedStreamUrl = null
                 refreshCanal2DocumentStartScript(url)
                 applyCanal2Bounds(boundsJson)
                 loadUrlInEmbedWrapper(url, safeChannel, safeAudio, introPlaying)
@@ -1053,9 +1069,10 @@ class MainActivity : AppCompatActivity() {
                 canal2Active = true
                 canal2PrewarmOnly = false
                 canal2ExtractorMode = false
-                canal2UiMode = ExtractorUiMode.FALLBACK_PLAYER
+                canal2UiMode = ExtractorUiMode.HIDDEN
                 canal2TargetUrl = url
                 canal2LastEmbedUrl = null
+                canal2LastCommittedStreamUrl = null
                 canal2AudioPref = safeAudio
                 canal2IntroPlaying = introPlaying
                 refreshCanal2DocumentStartScript(url)
@@ -1131,6 +1148,12 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun hasCapturedStream(): Boolean = nativeStreamProxy.hasCapturedStream(canal2StreamSessionId)
+
+        @JavascriptInterface
+        fun isChallengeVisible(): Boolean = canal2UiMode == ExtractorUiMode.CHALLENGE
+
+        @JavascriptInterface
+        fun getInitialServerSkipCount(): Int = nativeStreamProxy.getRejectedServerCount(canal2Channel, canal2TargetUrl)
 
         @JavascriptInterface
         fun onControlFrameAttached(@Suppress("UNUSED_PARAMETER") url: String) {
