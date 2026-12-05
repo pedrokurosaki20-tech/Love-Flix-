@@ -25,10 +25,13 @@ import { useNavigation } from '../context/NavigationContext';
 import { useUserData } from '../context/UserDataContext';
 import type { ExternalPlaybackAction } from '../types/externalRoom';
 import {
-  tmdbService,
-  isCinemaOnlyMovie,
+  formatRuntime,
+  getGenreNames,
   getMediaTitle,
+  getMediaYear,
   getPosterUrl,
+  isCinemaOnlyMovie,
+  tmdbService,
 } from '../services/tmdb';
 import type { TMDBMediaItem, TMDBMediaDetail, TMDBEpisode } from '../types/tmdb';
 import { LOVEFLIX_PRESET_AVATARS } from '../utils/avatars';
@@ -71,7 +74,7 @@ function isSessionWelcomeMessage(text: string): boolean {
 
 export const SessaoFlixPage: React.FC = () => {
   const { route } = useNavigation();
-  const { profile, pushToast } = useUserData();
+  const { profile, pushToast, updateProfile } = useUserData();
   const preferredAudio: 'pt' | 'original' = profile.audioLanguage === 'original' ? 'original' : 'pt';
   const preferredSubtitles: 'auto' | 'always' | 'off' =
     profile.subtitlePreference === 'always' || profile.subtitlePreference === 'off'
@@ -190,6 +193,22 @@ export const SessaoFlixPage: React.FC = () => {
 
   const isStageFullscreenRef = useRef(false);
   isStageFullscreenRef.current = isStageFullscreen;
+
+  const roomMediaMetaRef = useRef<{
+    title: string;
+    subtitle: string;
+    poster: string;
+    duration: string;
+    genres: string;
+    overview: string;
+  }>({
+    title: '',
+    subtitle: '',
+    poster: '',
+    duration: '',
+    genres: '',
+    overview: '',
+  });
 
   useEffect(() => {
     const syncFsState = () => {
@@ -996,6 +1015,88 @@ export const SessaoFlixPage: React.FC = () => {
 
   // Note: Strictly respect the room's chosen channel without silent cross-channel switching
 
+  // Fetch rich TMDB metadata for the room player Info drawer & top bar
+  useEffect(() => {
+    if (!isConnected || !syncedMedia) {
+      roomMediaMetaRef.current = {
+        title: '',
+        subtitle: '',
+        poster: '',
+        duration: '',
+        genres: '',
+        overview: '',
+      };
+      return;
+    }
+
+    const baseSub =
+      syncedMedia.mediaType === 'tv' && syncedMedia.season && syncedMedia.episode
+        ? `T${syncedMedia.season} · E${syncedMedia.episode}${
+            syncedMedia.episodeTitle ? ` - ${syncedMedia.episodeTitle}` : ''
+          }`
+        : '';
+    const initialPoster = syncedMedia.posterUrl || getPosterUrl(syncedMedia.posterPath, 'w342') || '';
+    roomMediaMetaRef.current = {
+      title: syncedMedia.title || '',
+      subtitle: baseSub,
+      poster: initialPoster,
+      duration: '',
+      genres: '',
+      overview: '',
+    };
+
+    let cancelled = false;
+    const fetchDetails =
+      syncedMedia.mediaType === 'tv'
+        ? tmdbService.getTVDetails(syncedMedia.tmdbId)
+        : tmdbService.getMovieDetails(syncedMedia.tmdbId);
+
+    fetchDetails
+      .then((detail) => {
+        if (cancelled) return;
+        const subtitle =
+          syncedMedia.mediaType === 'tv' && syncedMedia.season && syncedMedia.episode
+            ? `T${syncedMedia.season} · E${syncedMedia.episode}${
+                syncedMedia.episodeTitle ? ` - ${syncedMedia.episodeTitle}` : ''
+              }`
+            : getMediaYear(detail) || baseSub;
+        const runtimeMins =
+          syncedMedia.mediaType === 'tv'
+            ? detail.episode_run_time?.[0] || null
+            : detail.runtime || null;
+        const nextMeta = {
+          title: syncedMedia.title || detail.title || detail.name || '',
+          subtitle,
+          poster: getPosterUrl(detail.poster_path, 'w342') || initialPoster,
+          duration: formatRuntime(runtimeMins),
+          genres: getGenreNames(detail, 3).join(', '),
+          overview: detail.overview || '',
+        };
+        roomMediaMetaRef.current = nextMeta;
+        try {
+          iframeRef.current?.contentWindow?.postMessage(
+            { type: 'LOVEFLIX_SET_META', ...nextMeta },
+            '*'
+          );
+        } catch {}
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isConnected,
+    syncedMedia?.tmdbId,
+    syncedMedia?.mediaType,
+    syncedMedia?.title,
+    syncedMedia?.posterPath,
+    syncedMedia?.posterUrl,
+    syncedMedia?.season,
+    syncedMedia?.episode,
+    syncedMedia?.episodeTitle,
+  ]);
+
   // Reset host live playback cache whenever the room or active media changes
   useEffect(() => {
     hostLivePlaybackRef.current = null;
@@ -1043,6 +1144,21 @@ export const SessaoFlixPage: React.FC = () => {
         return;
       }
 
+      if (d.type === 'LOVEFLIX_CLOSE_PLAYER') {
+        if (isStageFullscreenRef.current) {
+          toggleRoomStageFullscreen();
+        } else {
+          setIsParticipantsOpen(false);
+          disconnectExternalRoom();
+        }
+        return;
+      }
+
+      if (d.type === 'LOVEFLIX_AUDIO_CHANGE') {
+        updateProfile({ audioLanguage: d.audioPref === 'original' ? 'original' : 'pt' });
+        return;
+      }
+
       if (d.type === 'LOVEFLIX_PLAYER_READY') {
         setIframeLoading(false);
       }
@@ -1053,11 +1169,26 @@ export const SessaoFlixPage: React.FC = () => {
         }
         try {
           const fsDoc = document as Document & { webkitFullscreenElement?: Element | null };
-          const isFsNow = Boolean(document.fullscreenElement || fsDoc.webkitFullscreenElement);
+          const isFsNow = Boolean(
+            isStageFullscreenRef.current ||
+              document.fullscreenElement ||
+              fsDoc.webkitFullscreenElement
+          );
           iframeRef.current?.contentWindow?.postMessage(
             { type: 'LOVEFLIX_FULLSCREEN_STATE', fullscreen: isFsNow },
             '*'
           );
+          const metaTitle = roomMediaMetaRef.current.title || syncedMedia.title;
+          if (metaTitle) {
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                type: 'LOVEFLIX_SET_META',
+                ...roomMediaMetaRef.current,
+                title: metaTitle,
+              },
+              '*'
+            );
+          }
         } catch {}
       }
 
@@ -1129,6 +1260,7 @@ export const SessaoFlixPage: React.FC = () => {
     return () => window.removeEventListener('message', onMessage);
   }, [
     currentChannel,
+    disconnectExternalRoom,
     effectiveIsPlayingIntro,
     getLiveRoomPositionSec,
     isConnected,
@@ -1139,6 +1271,7 @@ export const SessaoFlixPage: React.FC = () => {
     syncedMedia,
     syncedPlayback,
     toggleRoomStageFullscreen,
+    updateProfile,
   ]);
 
   // Subscribe to remote playback commands (play, pause, seek, sync) from the host
@@ -1263,6 +1396,22 @@ export const SessaoFlixPage: React.FC = () => {
       if (initialPausedRef.current) {
         nativeParams.set('paused', '1');
       }
+      const rMeta = roomMediaMetaRef.current;
+      const rTitle = rMeta.title || syncedMedia.title;
+      const rSub =
+        rMeta.subtitle ||
+        (syncedMedia.mediaType === 'tv' && syncedMedia.season && syncedMedia.episode
+          ? `T${syncedMedia.season} · E${syncedMedia.episode}${
+              syncedMedia.episodeTitle ? ` - ${syncedMedia.episodeTitle}` : ''
+            }`
+          : '');
+      const rPoster = rMeta.poster || syncedMedia.posterUrl || getPosterUrl(syncedMedia.posterPath, 'w342') || '';
+      if (rTitle) nativeParams.set('title', rTitle);
+      if (rSub) nativeParams.set('subtitle', rSub);
+      if (rPoster) nativeParams.set('poster', rPoster);
+      if (rMeta.duration) nativeParams.set('duration', rMeta.duration);
+      if (rMeta.genres) nativeParams.set('genres', rMeta.genres);
+      if (rMeta.overview) nativeParams.set('overview', rMeta.overview);
       return `/api/supercdn/native-player?${nativeParams.toString()}`;
     }
 
@@ -1294,6 +1443,22 @@ export const SessaoFlixPage: React.FC = () => {
     if (currentChannel === 1 && initialPausedRef.current) {
       streamParams.set('paused', '1');
     }
+    const rMeta = roomMediaMetaRef.current;
+    const rTitle = rMeta.title || syncedMedia.title;
+    const rSub =
+      rMeta.subtitle ||
+      (syncedMedia.mediaType === 'tv' && syncedMedia.season && syncedMedia.episode
+        ? `T${syncedMedia.season} · E${syncedMedia.episode}${
+            syncedMedia.episodeTitle ? ` - ${syncedMedia.episodeTitle}` : ''
+          }`
+        : '');
+    const rPoster = rMeta.poster || syncedMedia.posterUrl || getPosterUrl(syncedMedia.posterPath, 'w342') || '';
+    if (rTitle) streamParams.set('title', rTitle);
+    if (rSub) streamParams.set('subtitle', rSub);
+    if (rPoster) streamParams.set('poster', rPoster);
+    if (rMeta.duration) streamParams.set('duration', rMeta.duration);
+    if (rMeta.genres) streamParams.set('genres', rMeta.genres);
+    if (rMeta.overview) streamParams.set('overview', rMeta.overview);
     return `/api/supercdn/stream?${streamParams.toString()}`;
   }, [
     syncedMedia,

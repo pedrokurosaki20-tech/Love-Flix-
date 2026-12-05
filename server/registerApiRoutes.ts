@@ -13,7 +13,11 @@ import {
   type SubtitleTrackItem,
 } from './hlsEngine.js';
 import { discoverCuratedDoramas } from './catalogAvailability.js';
-import { renderStatusHtml, renderDirectVideoHtml } from './playerHtml.js';
+import {
+  renderStatusHtml,
+  renderDirectVideoHtml,
+  type PlayerMediaMeta,
+} from './playerHtml.js';
 import {
   checkTitleChannelAvailability,
   checkTvSearchAvailability,
@@ -56,6 +60,38 @@ function pruneCache(): void {
       if (removed >= excess) break;
     }
   }
+}
+
+const TMDB_POSTER_URL_RE =
+  /^https:\/\/image\.tmdb\.org\/t\/p\/[a-z0-9_]+\/[a-zA-Z0-9._-]+\.(jpg|jpeg|png|webp)$/i;
+
+function readQueryString(val: unknown, maxLen: number): string {
+  const raw = Array.isArray(val) ? val[0] : val;
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\r\n\0]/g, ' ').trim().slice(0, maxLen);
+}
+
+function parsePlayerMetaFromQuery(query: Request['query']): PlayerMediaMeta | undefined {
+  const title = readQueryString(query.title, 140);
+  const subtitle = readQueryString(query.subtitle, 160);
+  const rawPoster = readQueryString(query.poster, 240);
+  const poster = rawPoster && TMDB_POSTER_URL_RE.test(rawPoster) ? rawPoster : '';
+  const duration = readQueryString(query.duration, 32);
+  const genres = readQueryString(query.genres, 120);
+  const overview = readQueryString(query.overview, 500);
+
+  if (!title && !subtitle && !poster && !duration && !genres && !overview) {
+    return undefined;
+  }
+
+  return {
+    ...(title ? { title } : {}),
+    ...(subtitle ? { subtitle } : {}),
+    ...(poster ? { poster } : {}),
+    ...(duration ? { duration } : {}),
+    ...(genres ? { genres } : {}),
+    ...(overview ? { overview } : {}),
+  };
 }
 
 const ALLOWED_PREFIXES = [
@@ -402,6 +438,8 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
+      const meta = parsePlayerMetaFromQuery(req.query);
+
       const resolved = await resolveStreamWithFallback({
         type,
         imdb,
@@ -412,6 +450,7 @@ export function registerApiRoutes(app: Express): void {
         warmOnly,
         allowFallback,
         audioPref,
+        meta,
       });
 
       if (warmOnly) {
@@ -519,11 +558,13 @@ export function registerApiRoutes(app: Express): void {
       }
     }
 
+    const meta = parsePlayerMetaFromQuery(req.query);
+
     res
       .status(200)
       .setHeader('Content-Type', 'text/html; charset=utf-8')
       .setHeader('Cache-Control', 'no-store')
-      .send(renderDirectVideoHtml(rawSrc, validatedSubs, null));
+      .send(renderDirectVideoHtml(rawSrc, validatedSubs, null, meta));
   });
 
   app.options('/api/supercdn/hls-warm-batch', (_req: Request, res: Response) => {

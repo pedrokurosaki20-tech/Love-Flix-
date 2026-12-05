@@ -439,8 +439,8 @@ class NativeStreamProxy {
                                         strippedBumper = true
                                     }
                                     val effectiveVariantUrl = variantConn.url?.toString() ?: firstVariantUrl
-                                    val (segUrl, keyUrl) = findFirstSegmentAndKeyUrl(checkPlaylist, effectiveVariantUrl)
-                                    if (!segUrl.isNullOrBlank() && !probeFirstSegmentHealthy(segUrl, keyUrl, headers, cookieHeader, embedReferer)) {
+                                    val probeTargets = findFirstSegmentAndKeyUrl(checkPlaylist, effectiveVariantUrl)
+                                    if (!probeFirstSegmentHealthy(probeTargets, headers, cookieHeader, embedReferer)) {
                                         rejectedVariant = true
                                     }
                                 }
@@ -471,8 +471,8 @@ class NativeStreamProxy {
                 finalManifestText = analysis.bumperTrimmedText
                 strippedBumper = true
             }
-            val (segUrl, keyUrl) = findFirstSegmentAndKeyUrl(finalManifestText, resolvedUrl)
-            if (!segUrl.isNullOrBlank() && !probeFirstSegmentHealthy(segUrl, keyUrl, headers, cookieHeader, embedReferer)) {
+            val probeTargets = findFirstSegmentAndKeyUrl(finalManifestText, resolvedUrl)
+            if (!probeFirstSegmentHealthy(probeTargets, headers, cookieHeader, embedReferer)) {
                 return null
             }
         }
@@ -490,7 +490,13 @@ class NativeStreamProxy {
         )
     }
 
-    private fun findFirstSegmentAndKeyUrl(mediaText: String, baseUrl: String): Pair<String?, String?> {
+    private data class FirstSegmentProbeTargets(
+        val segUrl: String?,
+        val mapUrl: String?,
+        val keyUrl: String?
+    )
+
+    private fun findFirstSegmentAndKeyUrl(mediaText: String, baseUrl: String): FirstSegmentProbeTargets {
         val lines = mediaText.split(Regex("\\r?\\n"))
         var keyUrl: String? = null
         var mapUrl: String? = null
@@ -522,16 +528,16 @@ class NativeStreamProxy {
                 break
             }
         }
-        return Pair(segUrl ?: mapUrl, keyUrl)
+        return FirstSegmentProbeTargets(segUrl = segUrl ?: mapUrl, mapUrl = mapUrl, keyUrl = keyUrl)
     }
 
     private fun probeFirstSegmentHealthy(
-        segUrl: String,
-        keyUrl: String?,
+        targets: FirstSegmentProbeTargets,
         headers: Map<String, String>,
         cookieHeader: String,
         embedReferer: String?
     ): Boolean {
+        val keyUrl = targets.keyUrl
         if (!keyUrl.isNullOrBlank() && isSafeExternalHttpUrl(keyUrl)) {
             try {
                 val keyConn = openConnectionWithHeaderFallback(
@@ -560,37 +566,124 @@ class NativeStreamProxy {
             }
         }
 
+        val mapUrl = targets.mapUrl
+        if (!mapUrl.isNullOrBlank() && isSafeExternalHttpUrl(mapUrl)) {
+            try {
+                val mapConn = openConnectionWithHeaderFallback(
+                    mapUrl,
+                    headers,
+                    resolveCookieHeader(mapUrl, cookieHeader, embedReferer),
+                    rangeHeader = "bytes=0-16383",
+                    timeoutMs = 5000,
+                    embedReferer = embedReferer,
+                    forceIdentityEncoding = true
+                )
+                try {
+                    val ms = mapConn.responseCode
+                    if (ms !in 200..299 && ms != 206) return false
+                    val mapBytes = readUpToBytes(mapConn.inputStream, 16384)
+                    if (mapBytes.size < 16) return false
+                    if (looksLikeTextErrorPayload(mapBytes)) return false
+                    val mapOffset = findDisguisedSegmentPayloadOffset(mapBytes, mapBytes.size)
+                    if (isIsoBmffAudioOnlySlice(mapBytes, mapOffset, mapBytes.size)) {
+                        return false
+                    }
+                } finally {
+                    mapConn.disconnect()
+                }
+            } catch (_: Exception) {
+                return false
+            }
+        }
+
+        val segUrl = targets.segUrl ?: return true
         if (!isSafeExternalHttpUrl(segUrl)) return false
         return try {
             val segConn = openConnectionWithHeaderFallback(
                 segUrl,
                 headers,
                 resolveCookieHeader(segUrl, cookieHeader, embedReferer),
-                rangeHeader = "bytes=0-4095",
-                timeoutMs = 5000,
+                rangeHeader = "bytes=0-65535",
+                timeoutMs = 5500,
                 embedReferer = embedReferer,
                 forceIdentityEncoding = true
             )
             try {
                 val ss = segConn.responseCode
                 if (ss !in 200..299 && ss != 206) return false
-                val headBytes = readUpToBytes(segConn.inputStream, 1024)
-                if (headBytes.size < 4) return false
-                val headStr = String(headBytes, 0, minOf(headBytes.size, 256), Charsets.UTF_8)
-                    .trimStart()
-                    .lowercase(Locale.ROOT)
-                if (
-                    headStr.startsWith("<html") ||
-                    headStr.startsWith("<!doctype") ||
-                    headStr.startsWith("<script") ||
-                    headStr.startsWith("<head") ||
-                    headStr.startsWith("<?xml") ||
-                    headStr.startsWith("{\"error") ||
-                    headStr.startsWith("{\"message") ||
-                    headStr.startsWith("\"error\"")
-                ) {
-                    return false
+                val headBytes = readUpToBytes(segConn.inputStream, 65536)
+                if (headBytes.size < 16) return false
+                if (looksLikeTextErrorPayload(headBytes)) return false
+
+                if (!keyUrl.isNullOrBlank()) {
+                    // AES-128 encrypted segments cannot have inner PES/atoms inspected before decryption
+                    return true
                 }
+
+                val payloadStart = findDisguisedSegmentPayloadOffset(headBytes, headBytes.size)
+                val avail = headBytes.size - payloadStart
+                if (avail < 16) return false
+
+                val looksLikeTs = avail >= 190 &&
+                    headBytes[payloadStart] == 0x47.toByte() &&
+                    headBytes[payloadStart + 188] == 0x47.toByte()
+
+                if (looksLikeTs) {
+                    var pos = payloadStart
+                    var videoPesCount = 0
+                    var audioPesCount = 0
+                    while (pos + 188 <= headBytes.size) {
+                        if (headBytes[pos] != 0x47.toByte()) {
+                            pos++
+                            continue
+                        }
+                        val pusi = (headBytes[pos + 1].toInt() and 0x40) != 0
+                        val afc = (headBytes[pos + 3].toInt() ushr 4) and 0x03
+                        var pOff = pos + 4
+                        if (afc == 2) {
+                            pos += 188
+                            continue
+                        }
+                        if (afc == 3 && pOff < pos + 188) {
+                            val afLen = headBytes[pOff].toInt() and 0xFF
+                            pOff += 1 + afLen
+                        }
+                        if (pusi && pOff + 4 <= pos + 188) {
+                            if (headBytes[pOff] == 0.toByte() &&
+                                headBytes[pOff + 1] == 0.toByte() &&
+                                headBytes[pOff + 2] == 1.toByte()
+                            ) {
+                                val streamId = headBytes[pOff + 3].toInt() and 0xFF
+                                if (streamId in 0xE0..0xEF) {
+                                    videoPesCount++
+                                } else if (streamId in 0xC0..0xDF) {
+                                    audioPesCount++
+                                }
+                            }
+                        }
+                        pos += 188
+                    }
+                    if (audioPesCount >= 3 && videoPesCount == 0) {
+                        return false
+                    }
+                } else {
+                    val b0 = headBytes[payloadStart].toInt() and 0xFF
+                    val b1 = headBytes[payloadStart + 1].toInt() and 0xFF
+                    val b2 = headBytes[payloadStart + 2].toInt() and 0xFF
+                    val b3 = headBytes[payloadStart + 3].toInt() and 0xFF
+                    val isId3 = b0 == 0x49 && b1 == 0x44 && b2 == 0x33
+                    val isAdts = b0 == 0xFF && ((b1 and 0xF6) == 0xF0)
+                    val isOggAudio = b0 == 0x4F && b1 == 0x67 && b2 == 0x67 && b3 == 0x53 &&
+                        !containsAsciiToken(headBytes, payloadStart, headBytes.size, "theo") &&
+                        !containsAsciiToken(headBytes, payloadStart, headBytes.size, "VP80")
+                    if (isId3 || isAdts || isOggAudio) {
+                        return false
+                    }
+                    if (isIsoBmffAudioOnlySlice(headBytes, payloadStart, headBytes.size)) {
+                        return false
+                    }
+                }
+
                 true
             } finally {
                 segConn.disconnect()
@@ -598,6 +691,63 @@ class NativeStreamProxy {
         } catch (_: Exception) {
             false
         }
+    }
+
+    private fun looksLikeTextErrorPayload(bytes: ByteArray): Boolean {
+        val sampleLen = minOf(bytes.size, 256)
+        val headStr = String(bytes, 0, sampleLen, Charsets.UTF_8)
+            .trimStart()
+            .lowercase(Locale.ROOT)
+        return headStr.startsWith("<html") ||
+            headStr.startsWith("<!doctype") ||
+            headStr.startsWith("<script") ||
+            headStr.startsWith("<head") ||
+            headStr.startsWith("<?xml") ||
+            headStr.startsWith("{\"error") ||
+            headStr.startsWith("{\"message") ||
+            headStr.startsWith("\"error\"")
+    }
+
+    private fun isIsoBmffAudioOnlySlice(bytes: ByteArray, start: Int, end: Int): Boolean {
+        if (end - start < 16) return false
+        val hasHdlr = containsAsciiToken(bytes, start, end, "hdlr")
+        val hasMoov = containsAsciiToken(bytes, start, end, "moov")
+        if (!hasHdlr && !hasMoov) return false
+
+        val hasVideo = containsAsciiToken(bytes, start, end, "vide") ||
+            containsAsciiToken(bytes, start, end, "avc1") ||
+            containsAsciiToken(bytes, start, end, "avc3") ||
+            containsAsciiToken(bytes, start, end, "hev1") ||
+            containsAsciiToken(bytes, start, end, "hvc1") ||
+            containsAsciiToken(bytes, start, end, "vp08") ||
+            containsAsciiToken(bytes, start, end, "vp09") ||
+            containsAsciiToken(bytes, start, end, "av01") ||
+            containsAsciiToken(bytes, start, end, "mp4v") ||
+            containsAsciiToken(bytes, start, end, "dvh1") ||
+            containsAsciiToken(bytes, start, end, "dvhe")
+        val hasAudio = containsAsciiToken(bytes, start, end, "soun") ||
+            containsAsciiToken(bytes, start, end, "mp4a") ||
+            containsAsciiToken(bytes, start, end, "ac-3") ||
+            containsAsciiToken(bytes, start, end, "ec-3") ||
+            containsAsciiToken(bytes, start, end, "Opus")
+        return hasAudio && !hasVideo
+    }
+
+    private fun containsAsciiToken(bytes: ByteArray, start: Int, end: Int, token: String): Boolean {
+        val tLen = token.length
+        if (end - start < tLen) return false
+        val limit = end - tLen
+        for (i in start..limit) {
+            var matched = true
+            for (j in 0 until tLen) {
+                if ((bytes[i + j].toInt() and 0xFF) != token[j].code) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) return true
+        }
+        return false
     }
 
     private fun readUpToBytes(input: InputStream?, maxBytes: Int): ByteArray {
@@ -1081,8 +1231,9 @@ class NativeStreamProxy {
     }
 
     private fun unwrapDisguisedSegmentStream(raw: InputStream): Pair<InputStream, Boolean> {
-        val pb = PushbackInputStream(raw, 512)
-        val buf = ByteArray(512)
+        val peekSize = 4096
+        val pb = PushbackInputStream(raw, peekSize)
+        val buf = ByteArray(peekSize)
         var filled = 0
         while (filled < buf.size) {
             val n = pb.read(buf, filled, buf.size - filled)
@@ -1101,37 +1252,64 @@ class NativeStreamProxy {
         }
     }
 
+    private fun isIsoBmffFourCcAt(buf: ByteArray, idx: Int): Boolean {
+        return (buf[idx] == 0x66.toByte() && buf[idx + 1] == 0x74.toByte() && buf[idx + 2] == 0x79.toByte() && buf[idx + 3] == 0x70.toByte()) ||
+            (buf[idx] == 0x73.toByte() && buf[idx + 1] == 0x74.toByte() && buf[idx + 2] == 0x79.toByte() && buf[idx + 3] == 0x70.toByte()) ||
+            (buf[idx] == 0x6D.toByte() && buf[idx + 1] == 0x6F.toByte() && buf[idx + 2] == 0x6F.toByte() && buf[idx + 3] == 0x66.toByte()) ||
+            (buf[idx] == 0x6D.toByte() && buf[idx + 1] == 0x6F.toByte() && buf[idx + 2] == 0x6F.toByte() && buf[idx + 3] == 0x76.toByte())
+    }
+
     private fun findDisguisedSegmentPayloadOffset(buf: ByteArray, len: Int): Int {
         if (len < 16) return 0
+        // Already valid MPEG-TS or ISO BMFF right at byte 0
+        if (len >= 190 && buf[0] == 0x47.toByte() && buf[188] == 0x47.toByte()) {
+            return 0
+        }
+        if (isIsoBmffFourCcAt(buf, 4)) {
+            return 0
+        }
+
+        // Search up to 4096B for 3 consecutive periodic 0x47 MPEG-TS sync bytes
+        val tsLimit3 = len - 377
+        if (tsLimit3 >= 1) {
+            for (i in 1..tsLimit3) {
+                if (buf[i] == 0x47.toByte() && buf[i + 188] == 0x47.toByte() && buf[i + 376] == 0x47.toByte()) {
+                    return i
+                }
+            }
+        }
+        // Fallback for short tail slices: require image/font disguised prefix + 2 periodic 0x47 sync bytes
         val b0 = buf[0].toInt() and 0xFF
         val b1 = buf[1].toInt() and 0xFF
         val b2 = buf[2].toInt() and 0xFF
         val b3 = buf[3].toInt() and 0xFF
-        val isPng = b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47
-        val isGif = b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38
-        val isJpeg = b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF
-        val isBmp = b0 == 0x42 && b1 == 0x4D
-        val isRiff = b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46
-        if (!isPng && !isGif && !isJpeg && !isBmp && !isRiff) return 0
-
-        // Search for MPEG-TS 188-byte periodic sync byte 0x47
-        val tsLimit = len - 189
-        if (tsLimit >= 4) {
-            for (i in 4..tsLimit) {
+        val isDisguisedPrefix = (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) ||
+            (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) ||
+            (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) ||
+            (b0 == 0x42 && b1 == 0x4D) ||
+            (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) ||
+            (b0 == 0x77 && b1 == 0x4F && b2 == 0x46) // wOFF / wOF2
+        val tsLimit2 = len - 189
+        if (isDisguisedPrefix && tsLimit2 >= 4) {
+            for (i in 4..tsLimit2) {
                 if (buf[i] == 0x47.toByte() && buf[i + 188] == 0x47.toByte()) {
                     return i
                 }
             }
         }
-        // Fallback: search for ISO BMFF fMP4 box ('ftyp', 'styp', 'moof')
+
+        // Fallback: search for ISO BMFF fMP4 box ('ftyp', 'styp', 'moof', 'moov') with valid size header
         val mp4Limit = len - 8
         if (mp4Limit >= 8) {
             for (i in 8..mp4Limit) {
-                val isFtyp = buf[i] == 0x66.toByte() && buf[i + 1] == 0x74.toByte() && buf[i + 2] == 0x79.toByte() && buf[i + 3] == 0x70.toByte()
-                val isStyp = buf[i] == 0x73.toByte() && buf[i + 1] == 0x74.toByte() && buf[i + 2] == 0x79.toByte() && buf[i + 3] == 0x70.toByte()
-                val isMoof = buf[i] == 0x6D.toByte() && buf[i + 1] == 0x6F.toByte() && buf[i + 2] == 0x6F.toByte() && buf[i + 3] == 0x66.toByte()
-                if (isFtyp || isStyp || isMoof) {
-                    return i - 4
+                if (isIsoBmffFourCcAt(buf, i)) {
+                    val boxSize = ((buf[i - 4].toInt() and 0xFF) shl 24) or
+                        ((buf[i - 3].toInt() and 0xFF) shl 16) or
+                        ((buf[i - 2].toInt() and 0xFF) shl 8) or
+                        (buf[i - 1].toInt() and 0xFF)
+                    if (boxSize in 8..16_777_216) {
+                        return i - 4
+                    }
                 }
             }
         }
@@ -1226,6 +1404,12 @@ class NativeStreamProxy {
         val hasPtAudio = audioLines.any { isPtAudioLine(it) }
         val hasOriginalAudio = audioLines.any { !isPtAudioLine(it) }
         val stripAudioVariants = hasAnyVideoVariant(manifestText)
+        val hasAvcVariant = lines.any { raw ->
+            val t = raw.trim()
+            t.startsWith("#EXT-X-STREAM-INF:") &&
+                !isAudioOnlyStreamInf(t) &&
+                Regex("CODECS=\"[^\"]*(avc1|avc3)", RegexOption.IGNORE_CASE).containsMatchIn(t)
+        }
         var selectedOriginal = false
         var nextBareIsVariant = false
         var skipNextVariantUri = false
@@ -1240,7 +1424,10 @@ class NativeStreamProxy {
 
             if (trimmed.startsWith("#")) {
                 if (trimmed.startsWith("#EXT-X-STREAM-INF:")) {
-                    if (stripAudioVariants && isAudioOnlyStreamInf(trimmed)) {
+                    val isHevcOnly = hasAvcVariant &&
+                        Regex("CODECS=\"[^\"]*(hev1|hvc1|av01)", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) &&
+                        !Regex("CODECS=\"[^\"]*(avc1|avc3)", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+                    if ((stripAudioVariants && isAudioOnlyStreamInf(trimmed)) || isHevcOnly) {
                         skipNextVariantUri = true
                         continue
                     }
@@ -1397,6 +1584,7 @@ class NativeStreamProxy {
 
     private fun isAudioOnlyStreamInf(line: String): Boolean {
         val upper = line.uppercase(Locale.ROOT)
+        if (upper.contains("VIDEO=\"NONE\"") || upper.contains("VIDEO=NONE")) return true
         if (upper.contains("RESOLUTION=")) return false
         val codecsMatch = Regex("CODECS=\"([^\"]+)\"", RegexOption.IGNORE_CASE).find(line) ?: return false
         val codecs = codecsMatch.groupValues[1].lowercase(Locale.ROOT)
@@ -1411,7 +1599,7 @@ class NativeStreamProxy {
         } catch (_: Exception) {
             ""
         }
-        if (Regex("(^|[/._-])(audio|aud|sound|mp4a|aac)([/._-]|$)").containsMatchIn(path)) {
+        if (Regex("(^|[/._-])(audio|sound|mp4a|aac|track[-_]?a|stream[-_]?a|audio[-_]?track)([/._-]|$)").containsMatchIn(path)) {
             return true
         }
         val sampleLines = text.split(Regex("\\r?\\n"))

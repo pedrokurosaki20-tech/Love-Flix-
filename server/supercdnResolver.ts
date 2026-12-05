@@ -15,7 +15,11 @@ import {
   probeStreamBetterAvailable,
 } from './catalogAvailability.js';
 import { isMovieCinemaOnly } from './cinemaFilter.js';
-import { renderStatusHtml, renderDirectVideoHtml } from './playerHtml.js';
+import {
+  renderStatusHtml,
+  renderDirectVideoHtml,
+  type PlayerMediaMeta,
+} from './playerHtml.js';
 
 export interface SuperCdnResolvedEntry {
   kind: 'redirect' | 'html';
@@ -627,8 +631,9 @@ export async function resolveSuperCdnChannel(params: {
   channel: 1 | 2 | 3;
   warmOnly?: boolean;
   audioPref?: AudioLanguagePreference;
+  meta?: PlayerMediaMeta;
 }): Promise<SuperCdnResolvedEntry> {
-  const { type, tmdbId, season, episode, channel, warmOnly } = params;
+  const { type, tmdbId, season, episode, channel, warmOnly, meta } = params;
   let imdb = (params.imdb || '').trim();
   if (!/^tt\d{4,12}$/i.test(imdb) && tmdbId) {
     imdb = await resolveTmdbImdbId(type === 'tvshow' ? 'tv' : 'movie', tmdbId);
@@ -641,6 +646,36 @@ export async function resolveSuperCdnChannel(params: {
   if (cached && cached.expiresAt > Date.now()) {
     if (warmOnly && cached.masterHlsUrl && cached.embedOrigin) {
       await warmInitialHlsStream(cached.masterHlsUrl, cached.embedOrigin, true, audioPref);
+    }
+    if (!warmOnly && cached.available && cached.kind === 'html') {
+      if (cached.directMediaUrl) {
+        return {
+          ...cached,
+          html: renderDirectVideoHtml(
+            cached.directMediaUrl,
+            cached.subtitleTracks || [],
+            null,
+            meta
+          ),
+        };
+      }
+      if (cached.masterHlsUrl && cached.embedOrigin) {
+        const proxiedMasterPath = buildHlsProxyPath(
+          cached.masterHlsUrl,
+          cached.embedOrigin,
+          'manifest',
+          audioPref
+        );
+        return {
+          ...cached,
+          html: renderDirectVideoHtml(
+            proxiedMasterPath,
+            cached.subtitleTracks || [],
+            null,
+            meta
+          ),
+        };
+      }
     }
     return cached;
   }
@@ -769,7 +804,7 @@ export async function resolveSuperCdnChannel(params: {
         kind: 'html',
         available: true,
         resolvedChannel: 1,
-        html: renderDirectVideoHtml(resolvedStreamUrl, captionTracks),
+        html: renderDirectVideoHtml(resolvedStreamUrl, captionTracks, null, meta),
         directMediaUrl: resolvedStreamUrl,
         subtitleTracks: captionTracks,
         expiresAt: Date.now() + SUPERCDN_CACHE_TTL_MS,
@@ -948,7 +983,12 @@ export async function resolveSuperCdnChannel(params: {
                         'manifest',
                         audioPref
                       );
-                      const playerHtml = renderDirectVideoHtml(proxiedMasterPath, subtitleTracks, null);
+                      const playerHtml = renderDirectVideoHtml(
+                        proxiedMasterPath,
+                        subtitleTracks,
+                        null,
+                        meta
+                      );
                       const entry: SuperCdnResolvedEntry = {
                         kind: 'html',
                         available: true,
@@ -1217,6 +1257,7 @@ export async function resolveStreamWithFallback(params: {
   warmOnly?: boolean;
   allowFallback?: boolean;
   audioPref?: AudioLanguagePreference;
+  meta?: PlayerMediaMeta;
 }): Promise<SuperCdnResolvedEntry> {
   const primary = await resolveSuperCdnChannel(params);
   if (primary.available || params.warmOnly || params.allowFallback === false) {
