@@ -411,52 +411,59 @@ class NativeStreamProxy {
             if (!hasAnyVideoVariant(cleaned)) {
                 return null
             }
-            val firstVariantUrl = findFirstVideoVariantUrl(cleaned, resolvedUrl)
-            if (!firstVariantUrl.isNullOrBlank() && isSafeExternalHttpUrl(firstVariantUrl)) {
-                var rejectedVariant = false
-                try {
-                    val variantConn = openConnectionWithHeaderFallback(
-                        firstVariantUrl,
-                        headers,
-                        resolveCookieHeader(firstVariantUrl, cookieHeader, embedReferer),
-                        rangeHeader = null,
-                        timeoutMs = 5000,
-                        embedReferer = embedReferer
-                    )
+            val candidateVariants = findVideoVariantUrls(cleaned, resolvedUrl)
+            if (candidateVariants.isNotEmpty()) {
+                var anyHealthy = false
+                var anyRejected = false
+                for (variantUrl in candidateVariants.take(3)) {
+                    if (!isSafeExternalHttpUrl(variantUrl)) continue
                     try {
-                        val vStatus = variantConn.responseCode
-                        if (vStatus in 200..299) {
-                            val vBytes = readBoundedBytes(variantConn.inputStream, 2 * 1024 * 1024)
-                            val vText = stripUtf8Bom(vBytes?.toString(Charsets.UTF_8) ?: "")
-                            if (vText.startsWith("#EXTM3U") && !vText.contains("#EXT-X-STREAM-INF")) {
-                                val vIsVod = vText.contains("#EXT-X-ENDLIST")
-                                val vAnalysis = analyzeMediaPlaylist(vText)
-                                if (vIsVod && vAnalysis.totalDurationSec in 0.1..89.9) {
-                                    rejectedVariant = true
-                                } else {
-                                    val checkPlaylist = vAnalysis.bumperTrimmedText ?: vText
-                                    if (vAnalysis.bumperTrimmedText != null) {
-                                        strippedBumper = true
+                        val variantConn = openConnectionWithHeaderFallback(
+                            variantUrl,
+                            headers,
+                            resolveCookieHeader(variantUrl, cookieHeader, embedReferer),
+                            rangeHeader = null,
+                            timeoutMs = 5000,
+                            embedReferer = embedReferer
+                        )
+                        try {
+                            val vStatus = variantConn.responseCode
+                            if (vStatus in 200..299) {
+                                val vBytes = readBoundedBytes(variantConn.inputStream, 2 * 1024 * 1024)
+                                val vText = stripUtf8Bom(vBytes?.toString(Charsets.UTF_8) ?: "")
+                                if (vText.startsWith("#EXTM3U") && !vText.contains("#EXT-X-STREAM-INF")) {
+                                    val vIsVod = vText.contains("#EXT-X-ENDLIST")
+                                    val vAnalysis = analyzeMediaPlaylist(vText)
+                                    if (vIsVod && vAnalysis.totalDurationSec in 0.1..89.9) {
+                                        anyRejected = true
+                                    } else {
+                                        val checkPlaylist = vAnalysis.bumperTrimmedText ?: vText
+                                        if (vAnalysis.bumperTrimmedText != null) {
+                                            strippedBumper = true
+                                        }
+                                        val effectiveVariantUrl = variantConn.url?.toString() ?: variantUrl
+                                        val probeTargets = findFirstSegmentAndKeyUrl(checkPlaylist, effectiveVariantUrl)
+                                        if (probeFirstSegmentHealthy(probeTargets, headers, cookieHeader, embedReferer)) {
+                                            anyHealthy = true
+                                            break
+                                        } else {
+                                            anyRejected = true
+                                        }
                                     }
-                                    val effectiveVariantUrl = variantConn.url?.toString() ?: firstVariantUrl
-                                    val probeTargets = findFirstSegmentAndKeyUrl(checkPlaylist, effectiveVariantUrl)
-                                    if (!probeFirstSegmentHealthy(probeTargets, headers, cookieHeader, embedReferer)) {
-                                        rejectedVariant = true
-                                    }
+                                } else if (!vText.startsWith("#EXTM3U")) {
+                                    anyRejected = true
                                 }
-                            } else if (!vText.startsWith("#EXTM3U")) {
-                                rejectedVariant = true
+                            } else if (vStatus >= 400) {
+                                anyRejected = true
                             }
-                        } else if (vStatus >= 400) {
-                            rejectedVariant = true
+                        } finally {
+                            variantConn.disconnect()
                         }
-                    } finally {
-                        variantConn.disconnect()
+                    } catch (_: Exception) {
+                        // Transient network failure; keep master manifest if no variant was strictly invalid
                     }
-                } catch (_: Exception) {
-                    // Transient network failure; keep master manifest only if variant wasn't explicitly invalid
                 }
-                if (rejectedVariant) return null
+                if (!anyHealthy && anyRejected) return null
             }
         } else {
             if (looksLikeAudioOnlyMediaPlaylist(resolvedUrl, cleaned)) {
@@ -818,21 +825,32 @@ class NativeStreamProxy {
         return strategies
     }
 
-    private fun findFirstVideoVariantUrl(masterText: String, masterUrl: String): String? {
+    private fun findVideoVariantUrls(masterText: String, masterUrl: String): List<String> {
         val lines = masterText.split(Regex("\\r?\\n"))
-        var takeNext = false
+        val preferred = ArrayList<String>()
+        val fallback = ArrayList<String>()
+        var currentInf: String? = null
         for (raw in lines) {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) continue
             if (trimmed.startsWith("#")) {
-                takeNext = trimmed.startsWith("#EXT-X-STREAM-INF:") && !isAudioOnlyStreamInf(trimmed)
+                currentInf = if (trimmed.startsWith("#EXT-X-STREAM-INF:") && !isAudioOnlyStreamInf(trimmed)) trimmed else null
                 continue
             }
-            if (takeNext) {
-                return resolveUrl(masterUrl, trimmed)
+            if (currentInf != null) {
+                val url = resolveUrl(masterUrl, trimmed)
+                val infLower = currentInf.lowercase(Locale.ROOT)
+                val isAvc = infLower.contains("avc1") || infLower.contains("avc3")
+                val hasDolbyOnly = Regex("(ac-3|ec-3|eac3|dts|mlp|truehd)").containsMatchIn(infLower) && !infLower.contains("mp4a")
+                if ((isAvc || !Regex("(hev1|hvc1|av01)").containsMatchIn(infLower)) && !hasDolbyOnly) {
+                    preferred.add(url)
+                } else {
+                    fallback.add(url)
+                }
+                currentInf = null
             }
         }
-        return null
+        return preferred + fallback
     }
 
     private fun probeHlsCandidate(
@@ -1186,22 +1204,25 @@ class NativeStreamProxy {
 
             var bodyStream: InputStream = conn.inputStream
             var strippedFakePrefix = false
+            var unwrappedMime: String? = null
             if (kind == "segment" && isIdentityBody) {
-                val (unwrappedStream, wasTrimmed) = unwrapDisguisedSegmentStream(bodyStream)
+                val (unwrappedStream, wasTrimmed, detectedMime) = unwrapDisguisedSegmentStream(bodyStream, targetPath)
                 bodyStream = unwrappedStream
                 strippedFakePrefix = wasTrimmed
+                unwrappedMime = detectedMime
             }
 
             val isDisguisedCt = ct.startsWith("image/") || ct.startsWith("font/") || ct.startsWith("text/") || ct.contains("octet-stream")
             val mime = when {
                 kind == "key" -> "application/octet-stream"
-                strippedFakePrefix -> if (targetPath.endsWith(".m4s")) "video/iso.segment" else "video/mp2t"
+                strippedFakePrefix -> unwrappedMime ?: if (targetPath.endsWith(".m4s")) "video/iso.segment" else "video/mp2t"
                 ct.contains("mp4") -> "video/mp4"
                 ct.contains("mpegurl") -> "application/vnd.apple.mpegurl"
                 targetPath.endsWith(".m4s") -> "video/iso.segment"
                 targetPath.endsWith(".mp4") || targetPath.endsWith(".m4v") -> "video/mp4"
-                targetPath.endsWith(".m4a") || targetPath.endsWith(".aac") -> "audio/mp4"
-                kind == "segment" && isDisguisedCt -> "video/mp2t"
+                targetPath.endsWith(".m4a") -> "audio/mp4"
+                targetPath.endsWith(".aac") -> "audio/aac"
+                kind == "segment" && isDisguisedCt -> unwrappedMime ?: "video/mp2t"
                 ct.isNotBlank() -> ct.substringBefore(";").trim()
                 else -> "video/mp2t"
             }
@@ -1230,7 +1251,13 @@ class NativeStreamProxy {
         }
     }
 
-    private fun unwrapDisguisedSegmentStream(raw: InputStream): Pair<InputStream, Boolean> {
+    private data class UnwrapResult(
+        val stream: InputStream,
+        val wasTrimmed: Boolean,
+        val detectedMime: String?
+    )
+
+    private fun unwrapDisguisedSegmentStream(raw: InputStream, targetPath: String): UnwrapResult {
         val peekSize = 4096
         val pb = PushbackInputStream(raw, peekSize)
         val buf = ByteArray(peekSize)
@@ -1240,32 +1267,82 @@ class NativeStreamProxy {
             if (n <= 0) break
             filled += n
         }
-        if (filled <= 0) return Pair(pb, false)
+        if (filled <= 0) return UnwrapResult(pb, false, null)
 
         val trimOffset = findDisguisedSegmentPayloadOffset(buf, filled)
-        return if (trimOffset > 0 && trimOffset < filled) {
+        val effectiveStart = if (trimOffset in 1 until filled) trimOffset else 0
+        val detectedMime = detectUnwrappedSegmentMime(buf, effectiveStart, filled, targetPath)
+        return if (trimOffset in 1 until filled) {
             pb.unread(buf, trimOffset, filled - trimOffset)
-            Pair(pb, true)
+            UnwrapResult(pb, true, detectedMime)
         } else {
             pb.unread(buf, 0, filled)
-            Pair(pb, false)
+            UnwrapResult(pb, false, detectedMime)
         }
     }
 
+    private fun detectUnwrappedSegmentMime(buf: ByteArray, start: Int, len: Int, targetPath: String): String? {
+        val avail = len - start
+        if (avail < 8) return null
+        if (avail >= 190 && buf[start] == 0x47.toByte() && buf[start + 188] == 0x47.toByte()) {
+            return "video/mp2t"
+        }
+        if (isIsoBmffFourCcAt(buf, start + 4)) {
+            return when {
+                targetPath.endsWith(".m4a") -> "audio/mp4"
+                targetPath.endsWith(".mp4") || targetPath.endsWith(".m4v") -> "video/mp4"
+                else -> "video/iso.segment"
+            }
+        }
+        val b0 = buf[start].toInt() and 0xFF
+        val b1 = buf[start + 1].toInt() and 0xFF
+        val b2 = buf[start + 2].toInt() and 0xFF
+        if ((b0 == 0x49 && b1 == 0x44 && b2 == 0x33) || isAdtsHeaderAt(buf, start, len)) {
+            return "audio/aac"
+        }
+        return null
+    }
+
+    private fun isAdtsHeaderAt(buf: ByteArray, idx: Int, len: Int): Boolean {
+        if (idx + 7 > len) return false
+        val b0 = buf[idx].toInt() and 0xFF
+        val b1 = buf[idx + 1].toInt() and 0xFF
+        if (b0 != 0xFF || (b1 and 0xF6) != 0xF0) return false
+        val frameLen = (((buf[idx + 3].toInt() and 0x03) shl 11) or
+            ((buf[idx + 4].toInt() and 0xFF) shl 3) or
+            ((buf[idx + 5].toInt() and 0xE0) ushr 5))
+        if (frameLen !in 7..8192) return false
+        if (idx + frameLen + 2 <= len) {
+            val nb0 = buf[idx + frameLen].toInt() and 0xFF
+            val nb1 = buf[idx + frameLen + 1].toInt() and 0xFF
+            return nb0 == 0xFF && (nb1 and 0xF6) == 0xF0
+        }
+        return true
+    }
+
     private fun isIsoBmffFourCcAt(buf: ByteArray, idx: Int): Boolean {
-        return (buf[idx] == 0x66.toByte() && buf[idx + 1] == 0x74.toByte() && buf[idx + 2] == 0x79.toByte() && buf[idx + 3] == 0x70.toByte()) ||
-            (buf[idx] == 0x73.toByte() && buf[idx + 1] == 0x74.toByte() && buf[idx + 2] == 0x79.toByte() && buf[idx + 3] == 0x70.toByte()) ||
-            (buf[idx] == 0x6D.toByte() && buf[idx + 1] == 0x6F.toByte() && buf[idx + 2] == 0x6F.toByte() && buf[idx + 3] == 0x66.toByte()) ||
-            (buf[idx] == 0x6D.toByte() && buf[idx + 1] == 0x6F.toByte() && buf[idx + 2] == 0x6F.toByte() && buf[idx + 3] == 0x76.toByte())
+        return (buf[idx] == 0x66.toByte() && buf[idx + 1] == 0x74.toByte() && buf[idx + 2] == 0x79.toByte() && buf[idx + 3] == 0x70.toByte()) || // ftyp
+            (buf[idx] == 0x73.toByte() && buf[idx + 1] == 0x74.toByte() && buf[idx + 2] == 0x79.toByte() && buf[idx + 3] == 0x70.toByte()) || // styp
+            (buf[idx] == 0x6D.toByte() && buf[idx + 1] == 0x6F.toByte() && buf[idx + 2] == 0x6F.toByte() && buf[idx + 3] == 0x66.toByte()) || // moof
+            (buf[idx] == 0x6D.toByte() && buf[idx + 1] == 0x6F.toByte() && buf[idx + 2] == 0x6F.toByte() && buf[idx + 3] == 0x76.toByte()) || // moov
+            (buf[idx] == 0x73.toByte() && buf[idx + 1] == 0x69.toByte() && buf[idx + 2] == 0x64.toByte() && buf[idx + 3] == 0x78.toByte()) || // sidx
+            (buf[idx] == 0x65.toByte() && buf[idx + 1] == 0x6D.toByte() && buf[idx + 2] == 0x73.toByte() && buf[idx + 3] == 0x67.toByte()) || // emsg
+            (buf[idx] == 0x70.toByte() && buf[idx + 1] == 0x72.toByte() && buf[idx + 2] == 0x66.toByte() && buf[idx + 3] == 0x74.toByte()) // prft
     }
 
     private fun findDisguisedSegmentPayloadOffset(buf: ByteArray, len: Int): Int {
         if (len < 16) return 0
-        // Already valid MPEG-TS or ISO BMFF right at byte 0
+        // Already valid MPEG-TS, ISO BMFF, ID3 or ADTS AAC right at byte 0
         if (len >= 190 && buf[0] == 0x47.toByte() && buf[188] == 0x47.toByte()) {
             return 0
         }
         if (isIsoBmffFourCcAt(buf, 4)) {
+            return 0
+        }
+        if (buf[0] == 0x49.toByte() && buf[1] == 0x44.toByte() && buf[2] == 0x33.toByte()) {
+            return 0
+        }
+        if (isAdtsHeaderAt(buf, 0, len)) {
             return 0
         }
 
@@ -1278,7 +1355,7 @@ class NativeStreamProxy {
                 }
             }
         }
-        // Fallback for short tail slices: require image/font disguised prefix + 2 periodic 0x47 sync bytes
+        // Fallback for short tail slices or disguised audio segments: require image/font disguised prefix
         val b0 = buf[0].toInt() and 0xFF
         val b1 = buf[1].toInt() and 0xFF
         val b2 = buf[2].toInt() and 0xFF
@@ -1298,7 +1375,7 @@ class NativeStreamProxy {
             }
         }
 
-        // Fallback: search for ISO BMFF fMP4 box ('ftyp', 'styp', 'moof', 'moov') with valid size header
+        // Fallback: search for ISO BMFF fMP4 box ('ftyp', 'styp', 'moof', 'moov', 'sidx', ...) with valid size header
         val mp4Limit = len - 8
         if (mp4Limit >= 8) {
             for (i in 8..mp4Limit) {
@@ -1310,6 +1387,23 @@ class NativeStreamProxy {
                     if (boxSize in 8..16_777_216) {
                         return i - 4
                     }
+                }
+            }
+        }
+
+        // Fallback for disguised split audio (.aac) segments behind image/font headers
+        if (isDisguisedPrefix && len > 16) {
+            val id3Limit = len - 10
+            for (i in 4..id3Limit) {
+                if (buf[i] == 0x49.toByte() && buf[i + 1] == 0x44.toByte() && buf[i + 2] == 0x33.toByte()) {
+                    val vMaj = buf[i + 3].toInt() and 0xFF
+                    if (vMaj in 2..4) return i
+                }
+            }
+            val adtsLimit = len - 14
+            for (i in 4..adtsLimit) {
+                if (isAdtsHeaderAt(buf, i, len)) {
+                    return i
                 }
             }
         }
@@ -1396,13 +1490,31 @@ class NativeStreamProxy {
         )
     }
 
+    private fun isUnsupportedAudioLine(line: String): Boolean {
+        return Regex("(ac-3|ec-3|eac3|dts|mlp|truehd)", RegexOption.IGNORE_CASE).containsMatchIn(line) &&
+            !Regex("mp4a", RegexOption.IGNORE_CASE).containsMatchIn(line)
+    }
+
+    private fun extractGroupId(line: String): String {
+        val m = Regex("GROUP-ID=\"([^\"]+)\"", RegexOption.IGNORE_CASE).find(line)
+        return m?.groupValues?.getOrNull(1) ?: ""
+    }
+
     private fun rewriteManifest(manifestText: String, manifestUrl: String, session: SessionState): String {
         val lines = manifestText.split(Regex("\\r?\\n"))
         val audioLines = lines.filter {
-            it.startsWith("#EXT-X-MEDIA:") && it.uppercase(Locale.ROOT).contains("TYPE=AUDIO")
+            it.trimStart().startsWith("#EXT-X-MEDIA:") && it.uppercase(Locale.ROOT).contains("TYPE=AUDIO")
         }
-        val hasPtAudio = audioLines.any { isPtAudioLine(it) }
-        val hasOriginalAudio = audioLines.any { !isPtAudioLine(it) }
+        val hasMseAudioMedia = audioLines.any { !isUnsupportedAudioLine(it) }
+        val usableAudioLines = if (hasMseAudioMedia) audioLines.filter { !isUnsupportedAudioLine(it) } else audioLines
+
+        val ptGroupSet = HashSet<String>()
+        val origGroupSet = HashSet<String>()
+        for (al in usableAudioLines) {
+            val gid = extractGroupId(al)
+            if (isPtAudioLine(al)) ptGroupSet.add(gid) else origGroupSet.add(gid)
+        }
+
         val stripAudioVariants = hasAnyVideoVariant(manifestText)
         val hasAvcVariant = lines.any { raw ->
             val t = raw.trim()
@@ -1410,7 +1522,13 @@ class NativeStreamProxy {
                 !isAudioOnlyStreamInf(t) &&
                 Regex("CODECS=\"[^\"]*(avc1|avc3)", RegexOption.IGNORE_CASE).containsMatchIn(t)
         }
-        var selectedOriginal = false
+        val hasMseAudioVariant = lines.any { raw ->
+            val t = raw.trim()
+            t.startsWith("#EXT-X-STREAM-INF:") &&
+                !isAudioOnlyStreamInf(t) &&
+                !isUnsupportedAudioLine(t)
+        }
+        val selectedDefaultGroups = HashSet<String>()
         var nextBareIsVariant = false
         var skipNextVariantUri = false
 
@@ -1427,7 +1545,8 @@ class NativeStreamProxy {
                     val isHevcOnly = hasAvcVariant &&
                         Regex("CODECS=\"[^\"]*(hev1|hvc1|av01)", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) &&
                         !Regex("CODECS=\"[^\"]*(avc1|avc3)", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
-                    if ((stripAudioVariants && isAudioOnlyStreamInf(trimmed)) || isHevcOnly) {
+                    val isDolbyOnlyVariant = hasMseAudioVariant && isUnsupportedAudioLine(trimmed)
+                    if ((stripAudioVariants && isAudioOnlyStreamInf(trimmed)) || isHevcOnly || isDolbyOnlyVariant) {
                         skipNextVariantUri = true
                         continue
                     }
@@ -1441,27 +1560,29 @@ class NativeStreamProxy {
                 var updated = rawLine
 
                 if (trimmed.startsWith("#EXT-X-MEDIA:") && trimmed.uppercase(Locale.ROOT).contains("TYPE=AUDIO")) {
+                    if (hasMseAudioMedia && isUnsupportedAudioLine(trimmed)) {
+                        continue
+                    }
+                    val gid = extractGroupId(trimmed)
                     val isPt = isPtAudioLine(trimmed)
-                    val preferThis = if (session.audioPref == "original") {
-                        if (hasOriginalAudio) !isPt && !selectedOriginal else isPt
+                    val hasPtInGroup = ptGroupSet.contains(gid)
+                    val hasOrigInGroup = origGroupSet.contains(gid)
+                    val matchesWanted = if (session.audioPref == "original") {
+                        if (hasOrigInGroup) !isPt else true
                     } else {
-                        hasPtAudio && isPt
+                        if (hasPtInGroup) isPt else true
                     }
-                    if (preferThis && session.audioPref == "original" && !isPt) {
-                        selectedOriginal = true
+                    val isWinner = matchesWanted && selectedDefaultGroups.add(gid)
+                    val defaultFlag = if (isWinner) "YES" else "NO"
+                    updated = if (Regex("DEFAULT=(YES|NO)", RegexOption.IGNORE_CASE).containsMatchIn(updated)) {
+                        updated.replace(Regex("DEFAULT=(YES|NO)", RegexOption.IGNORE_CASE), "DEFAULT=$defaultFlag")
+                    } else {
+                        "$updated,DEFAULT=$defaultFlag"
                     }
-                    if ((session.audioPref == "original" && hasOriginalAudio) || (session.audioPref == "pt" && hasPtAudio)) {
-                        val flag = if (preferThis) "YES" else "NO"
-                        updated = if (Regex("DEFAULT=(YES|NO)", RegexOption.IGNORE_CASE).containsMatchIn(updated)) {
-                            updated.replace(Regex("DEFAULT=(YES|NO)", RegexOption.IGNORE_CASE), "DEFAULT=$flag")
-                        } else {
-                            "$updated,DEFAULT=$flag"
-                        }
-                        updated = if (Regex("AUTOSELECT=(YES|NO)", RegexOption.IGNORE_CASE).containsMatchIn(updated)) {
-                            updated.replace(Regex("AUTOSELECT=(YES|NO)", RegexOption.IGNORE_CASE), "AUTOSELECT=$flag")
-                        } else {
-                            "$updated,AUTOSELECT=$flag"
-                        }
+                    updated = if (Regex("AUTOSELECT=(YES|NO)", RegexOption.IGNORE_CASE).containsMatchIn(updated)) {
+                        updated.replace(Regex("AUTOSELECT=(YES|NO)", RegexOption.IGNORE_CASE), "AUTOSELECT=YES")
+                    } else {
+                        "$updated,AUTOSELECT=YES"
                     }
                 }
 

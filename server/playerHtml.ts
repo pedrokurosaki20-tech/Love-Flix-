@@ -1258,6 +1258,25 @@ export function renderDirectVideoHtml(
       let selectedManualSubIdx = null;
       let settingsOpen = false;
       let settingsView = 'main';
+      let userExplicitMuteAction = false;
+
+      const ensureAudibleIfNotUserMuted = () => {
+        if (userExplicitMuteAction) return;
+        try {
+          if (video.hasAttribute && video.hasAttribute('muted')) {
+            video.removeAttribute('muted');
+          }
+          if (video.muted) video.muted = false;
+          if (!Number.isFinite(video.volume) || video.volume === 0) video.volume = 1;
+        } catch {}
+      };
+
+      const isIncompatibleAudioCodec = (track) => {
+        const meta = String(
+          ((track && (track.audioCodec || track.codecs || track.groupId || track.name)) || '')
+        ).toLowerCase();
+        return /(ac-3|ec-3|eac3|dts|mlp|truehd)/.test(meta) && !meta.includes('mp4a');
+      };
 
       const isPortugueseAudioTrack = (track) => {
         const s = (
@@ -1496,6 +1515,7 @@ export function renderDirectVideoHtml(
 
       const safePlay = () => {
         if (holdingForIntro || playPending || userPaused || gatePaused) return;
+        ensureAudibleIfNotUserMuted();
         playPending = true;
         const p = video.play();
         if (p && typeof p.then === 'function') {
@@ -1608,6 +1628,8 @@ export function renderDirectVideoHtml(
         if (d.type === 'LOVEFLIX_END_INTRO') {
           if (holdingForIntro) {
             holdingForIntro = false;
+            ensureAudibleIfNotUserMuted();
+            updateControlIcons();
             enforceTrimFloor();
             if (getBufferedAhead() >= MIN_START_BUFFER_SEC || streamEnded) {
               initialCushionDone = true;
@@ -2324,6 +2346,7 @@ export function renderDirectVideoHtml(
       fillToggleBtn.addEventListener('click', stopBtnEvent(toggleFillMode));
       fsToggleBtn.addEventListener('click', stopBtnEvent(triggerFullscreen));
       muteBtn.addEventListener('click', stopBtnEvent(() => {
+        userExplicitMuteAction = true;
         if (video.muted || video.volume === 0) {
           video.muted = false;
           if (video.volume === 0) video.volume = 1;
@@ -2335,6 +2358,7 @@ export function renderDirectVideoHtml(
       }));
       volRange.addEventListener('input', (ev) => {
         ev.stopPropagation();
+        userExplicitMuteAction = true;
         const v = Number(volRange.value);
         video.volume = v;
         video.muted = v === 0;
@@ -2482,6 +2506,7 @@ export function renderDirectVideoHtml(
           triggerFullscreen();
         } else if (ev.key === 'm' || ev.key === 'M') {
           ev.preventDefault();
+          userExplicitMuteAction = true;
           video.muted = !video.muted;
           updateControlIcons();
           bumpControls();
@@ -2497,7 +2522,15 @@ export function renderDirectVideoHtml(
         }
       };
 
+      video.addEventListener('volumechange', () => {
+        if (!holdingForIntro && !userExplicitMuteAction && (video.muted || video.volume === 0)) {
+          ensureAudibleIfNotUserMuted();
+        }
+        updateControlIcons();
+      });
+
       video.addEventListener('loadedmetadata', () => {
+        ensureAudibleIfNotUserMuted();
         enforceTrimFloor();
         if (!trimRevealDone) {
           setTimeout(revealTrimVideo, getEffectiveTrimStart() > 0 ? 1800 : 450);
@@ -2616,15 +2649,24 @@ export function renderDirectVideoHtml(
       let switchedToNativeVideoFallback = false;
       let noVideoDetectedAt = 0;
       let nativeNoVideoSent = false;
+      let noAudioDetectedAt = 0;
+      let audioTrackFallbackIdx = 0;
+      let triedAudioSwapRecovery = false;
+      let triedAudioLevelSwitch = false;
 
       const resetNoVideoWatchdog = () => {
         noVideoDetectedAt = 0;
+      };
+
+      const resetNoAudioWatchdog = () => {
+        noAudioDetectedAt = 0;
       };
 
       const triggerNativeNoVideoFallback = () => {
         if (nativeNoVideoSent) return;
         nativeNoVideoSent = true;
         resetNoVideoWatchdog();
+        resetNoAudioWatchdog();
         try { video.pause(); } catch {}
         if (activeHls) {
           try { activeHls.destroy(); } catch {}
@@ -2642,14 +2684,17 @@ export function renderDirectVideoHtml(
         if (switchedToNativeVideoFallback || !activeHls || !isHlsSource) return false;
         switchedToNativeVideoFallback = true;
         resetNoVideoWatchdog();
+        resetNoAudioWatchdog();
         const resumeAt = Math.max(getEffectiveTrimStart(), video.currentTime || 0);
         const shouldResumePlay = !userPaused;
         try { activeHls.destroy(); } catch {}
         activeHls = null;
         showSpinner();
+        ensureAudibleIfNotUserMuted();
         video.src = src;
         video.load();
         const onNativeSwitchMeta = () => {
+          ensureAudibleIfNotUserMuted();
           if (resumeAt > 0.5) {
             try { video.currentTime = resumeAt; } catch {}
           }
@@ -2657,6 +2702,7 @@ export function renderDirectVideoHtml(
             gatePaused = false;
             safePlay();
           }
+          updateControlIcons();
           if (settingsOpen) renderSettingsBody();
         };
         video.addEventListener('loadedmetadata', onNativeSwitchMeta, { once: true });
@@ -2670,6 +2716,14 @@ export function renderDirectVideoHtml(
       const pickAlternativeHlsLevel = () => {
         if (!activeHls || !Array.isArray(activeHls.levels) || activeHls.levels.length < 2) return -1;
         const curIdx = activeHls.currentLevel;
+        for (let i = 0; i < activeHls.levels.length; i++) {
+          if (i === curIdx) continue;
+          const lvl = activeHls.levels[i];
+          const vc = String((lvl && (lvl.videoCodec || lvl.codecs)) || '').toLowerCase();
+          const ac = String((lvl && (lvl.audioCodec || lvl.codecs)) || '').toLowerCase();
+          const audioOk = !(/(ac-3|ec-3|eac3|dts|mlp)/.test(ac) && !ac.includes('mp4a'));
+          if ((vc.includes('avc1') || vc.includes('avc3')) && audioOk) return i;
+        }
         for (let i = 0; i < activeHls.levels.length; i++) {
           if (i === curIdx) continue;
           const lvl = activeHls.levels[i];
@@ -2729,7 +2783,88 @@ export function renderDirectVideoHtml(
         }
       };
 
-      video.addEventListener('pause', resetNoVideoWatchdog);
+      const checkNativeAudioHealth = () => {
+        if (nativeNoVideoSent || switchedToNativeVideoFallback) return;
+        if (typeof video.webkitAudioDecodedByteCount !== 'number') return;
+        if (video.webkitAudioDecodedByteCount > 0) {
+          resetNoAudioWatchdog();
+          return;
+        }
+        if (
+          !holdingForIntro &&
+          !gatePaused &&
+          !video.paused &&
+          !video.muted &&
+          video.volume > 0 &&
+          !userExplicitMuteAction &&
+          (video.videoWidth || 0) > 0 &&
+          video.readyState >= 3 &&
+          (video.currentTime || 0) >= Math.max(1.8, getEffectiveTrimStart() + 1.8)
+        ) {
+          const now = Date.now();
+          if (!noAudioDetectedAt) {
+            noAudioDetectedAt = now;
+            return;
+          }
+          const elapsed = now - noAudioDetectedAt;
+          if (!triedAudioSwapRecovery && activeHls && elapsed >= 2200) {
+            triedAudioSwapRecovery = true;
+            const tracksList = activeHls.audioTracks || [];
+            if (tracksList.length > 1) {
+              const cur = activeHls.audioTrack;
+              let nextIdx = -1;
+              for (let step = 0; step < tracksList.length; step++) {
+                const cand = (audioTrackFallbackIdx + step) % tracksList.length;
+                if (cand !== cur && !isIncompatibleAudioCodec(tracksList[cand])) {
+                  nextIdx = cand;
+                  break;
+                }
+              }
+              if (nextIdx < 0) {
+                for (let step = 0; step < tracksList.length; step++) {
+                  const cand = (audioTrackFallbackIdx + step) % tracksList.length;
+                  if (cand !== cur) {
+                    nextIdx = cand;
+                    break;
+                  }
+                }
+              }
+              audioTrackFallbackIdx += 1;
+              if (nextIdx >= 0) {
+                activeHls.audioTrack = nextIdx;
+                return;
+              }
+            }
+            if (typeof activeHls.swapAudioCodec === 'function') {
+              try {
+                activeHls.swapAudioCodec();
+                activeHls.recoverMediaError();
+                return;
+              } catch {}
+            }
+          }
+          if (!triedAudioLevelSwitch && activeHls && elapsed >= 4200) {
+            triedAudioLevelSwitch = true;
+            const altLvl = pickAlternativeHlsLevel();
+            if (altLvl >= 0) {
+              activeHls.currentLevel = altLvl;
+              return;
+            }
+          }
+          if (activeHls && !switchedToNativeVideoFallback && elapsed >= 6000) {
+            attemptInPlayerNativeVideoSwitch();
+          }
+        } else {
+          resetNoAudioWatchdog();
+        }
+      };
+
+      video.addEventListener('pause', () => {
+        resetNoVideoWatchdog();
+        resetNoAudioWatchdog();
+      });
+      video.addEventListener('seeking', resetNoAudioWatchdog);
+      video.addEventListener('seeked', resetNoAudioWatchdog);
       video.addEventListener('loadeddata', checkNativeVideoFrameHealth);
       video.addEventListener('error', () => {
         if (isNativeProxyStream && !activeHls) {
@@ -2742,6 +2877,7 @@ export function renderDirectVideoHtml(
         enforceTrimFloor();
         updateTimelineUI();
         checkNativeVideoFrameHealth();
+        checkNativeAudioHealth();
         const now = Date.now();
         if (now - lastReportedTimeAt > 2000) {
           lastReportedTimeAt = now;
@@ -2755,6 +2891,7 @@ export function renderDirectVideoHtml(
       });
 
       video.addEventListener('playing', () => {
+        ensureAudibleIfNotUserMuted();
         tapPlay.classList.remove('visible');
         revealTrimVideo();
         notifyParentReadyOnce();
@@ -2763,6 +2900,7 @@ export function renderDirectVideoHtml(
           hideSpinner();
         }
         checkNativeVideoFrameHealth();
+        checkNativeAudioHealth();
       });
 
       video.addEventListener('progress', () => {
@@ -3040,10 +3178,11 @@ export function renderDirectVideoHtml(
           const list = hls.audioTracks || [];
           if (!initialAudioSelected && list.length > 0) {
             if (list.length > 1) {
-              const targetIdx =
-                audioPref === 'original'
-                  ? list.findIndex((t) => !isPortugueseAudioTrack(t))
-                  : list.findIndex((t) => isPortugueseAudioTrack(t));
+              const wantMatch = (t) =>
+                audioPref === 'original' ? !isPortugueseAudioTrack(t) : isPortugueseAudioTrack(t);
+              let targetIdx = list.findIndex((t) => wantMatch(t) && !isIncompatibleAudioCodec(t));
+              if (targetIdx < 0) targetIdx = list.findIndex(wantMatch);
+              if (targetIdx < 0) targetIdx = list.findIndex((t) => !isIncompatibleAudioCodec(t));
               if (targetIdx >= 0 && hls.audioTrack !== targetIdx) {
                 hls.audioTrack = targetIdx;
               }
@@ -3122,6 +3261,8 @@ export function renderDirectVideoHtml(
           if (settingsOpen && (settingsView === 'main' || settingsView === 'audio')) renderSettingsBody();
         });
         hls.on(window.Hls.Events.AUDIO_TRACK_SWITCHED, () => {
+          ensureAudibleIfNotUserMuted();
+          updateControlIcons();
           syncSubtitleTrackMode();
           if (settingsOpen && (settingsView === 'main' || settingsView === 'audio')) renderSettingsBody();
         });

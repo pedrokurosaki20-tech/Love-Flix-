@@ -185,13 +185,31 @@ object Canal2Automation {
                     window.__LF_AUDIO_PREF = ${JSONObject.quote(safeAudio)};
                     window.__LF_INTRO_PLAYING = $introBool;
 
+                    var fallbackUnmuteUntil = 0;
+                    var fallbackUnmuteBtnClicks = 0;
+                    var lastFallbackUnmuteClickAt = 0;
+                    var wasExtractorOrIntroActive = false;
+
                     window.__lfSetIntroState = function(active) {
+                        var prev = !!window.__LF_INTRO_PLAYING;
                         window.__LF_INTRO_PLAYING = !!active;
+                        if (prev && !window.__LF_INTRO_PLAYING) {
+                            fallbackUnmuteUntil = Date.now() + 8000;
+                            fallbackUnmuteBtnClicks = 0;
+                        }
+                        if (typeof enforceIntroMediaState === 'function') {
+                            try { enforceIntroMediaState(); } catch (e) {}
+                        }
+                        if (typeof broadcastStateToIframes === 'function') {
+                            try { broadcastStateToIframes(); } catch (e) {}
+                        }
                     };
                     window.__lfSetAudioPref = function(pref) {
                         var nextPref = (pref === 'original') ? 'original' : 'pt';
                         var changed = window.__LF_AUDIO_PREF !== nextPref;
                         window.__LF_AUDIO_PREF = nextPref;
+                        fallbackUnmuteUntil = Date.now() + 8000;
+                        fallbackUnmuteBtnClicks = 0;
                         if (changed && typeof window.__lfOnAudioPrefChanged === 'function') {
                             try { window.__lfOnAudioPrefChanged(nextPref); } catch (e) {}
                         }
@@ -921,11 +939,65 @@ object Canal2Automation {
                         }
                     }
 
+                    function tryClickEmbedUnmuteIfMuted(doc) {
+                        if (!doc || !doc.querySelectorAll) return;
+                        var now = Date.now();
+                        if (now > fallbackUnmuteUntil || fallbackUnmuteBtnClicks >= 4 || (now - lastFallbackUnmuteClickAt) < 500) {
+                            return;
+                        }
+                        var unmuteSelectors = [
+                            '[data-plyr="mute"][aria-pressed="true"]',
+                            '.plyr__controls [data-plyr="mute"][aria-pressed="true"]',
+                            '.vjs-mute-control.vjs-vol-0',
+                            '.jw-icon-volume.jw-off',
+                            'button[aria-label*="unmute" i]',
+                            'button[aria-label*="ativar som" i]',
+                            'button[aria-label*="ativar áudio" i]',
+                            'button[aria-label*="ativar audio" i]',
+                            'button[title*="unmute" i]',
+                            'button[title*="ativar som" i]',
+                            'button[class*="unmute" i]'
+                        ].join(', ');
+                        try {
+                            var btns = doc.querySelectorAll(unmuteSelectors);
+                            for (var i = 0; i < btns.length; i++) {
+                                if (isVisibleEl(btns[i])) {
+                                    lastFallbackUnmuteClickAt = now;
+                                    fallbackUnmuteBtnClicks += 1;
+                                    triggerJsClick(btns[i]);
+                                    return;
+                                }
+                            }
+                        } catch (e) {}
+                    }
+
+                    function unmuteMediaEl(m) {
+                        if (!m) return;
+                        try {
+                            if (m.hasAttribute && m.hasAttribute('muted')) {
+                                m.removeAttribute('muted');
+                            }
+                            if (m.muted) m.muted = false;
+                            if (!isFinite(m.volume) || m.volume === 0) m.volume = 1;
+                            if (m.dataset) {
+                                m.dataset.lfIntroMuted = '';
+                                m.dataset.lfFallbackUnmuted = '1';
+                            }
+                        } catch (e) {}
+                    }
+
                     function enforceIntroMediaStateInDoc(docRef) {
                         var doc = docRef || document;
                         if (!doc || !doc.querySelectorAll) return;
                         var active = !!window.__LF_INTRO_PLAYING;
                         var extractorActive = isExtractorMode();
+                        if (extractorActive || active) {
+                            wasExtractorOrIntroActive = true;
+                        } else if (wasExtractorOrIntroActive) {
+                            wasExtractorOrIntroActive = false;
+                            fallbackUnmuteUntil = Date.now() + 8000;
+                            fallbackUnmuteBtnClicks = 0;
+                        }
                         if (extractorActive && !hasCapturedStreamNative()) {
                             var canKickControlTopPlayer = isControlFrame &&
                                 findServerCandidates(getClickableNodes()).length === 0 &&
@@ -936,6 +1008,8 @@ object Canal2Automation {
                             }
                         }
                         var medias = doc.querySelectorAll('video, audio');
+                        var now = Date.now();
+                        var needsUiUnmuteClick = false;
                         for (var i = 0; i < medias.length; i++) {
                             var m = medias[i];
                             if (extractorActive) {
@@ -953,9 +1027,14 @@ object Canal2Automation {
                                 }
                                 if (m.dataset) m.dataset.lfIntroMuted = '1';
                             } else {
-                                if (m.dataset && m.dataset.lfIntroMuted === '1') {
-                                    m.muted = false;
-                                    m.dataset.lfIntroMuted = '';
+                                var shouldEnsureUnmuted = (m.dataset && m.dataset.lfIntroMuted === '1') ||
+                                    (m.dataset && m.dataset.lfFallbackUnmuted !== '1') ||
+                                    (now <= fallbackUnmuteUntil);
+                                if (shouldEnsureUnmuted) {
+                                    if (m.muted || m.volume === 0) {
+                                        needsUiUnmuteClick = true;
+                                    }
+                                    unmuteMediaEl(m);
                                 }
                                 if (m.tagName === 'VIDEO') {
                                     trySkipInitialSelo(m);
@@ -964,6 +1043,9 @@ object Canal2Automation {
                                     try { m.play(); } catch (e) {}
                                 }
                             }
+                        }
+                        if (!extractorActive && !active && (needsUiUnmuteClick || now <= fallbackUnmuteUntil)) {
+                            tryClickEmbedUnmuteIfMuted(doc);
                         }
                     }
 
@@ -1123,6 +1205,9 @@ object Canal2Automation {
                                 if (window.__LF_INTRO_PLAYING || isExtractorMode()) {
                                     enforceIntroMediaState();
                                 } else {
+                                    if (Date.now() <= fallbackUnmuteUntil || (ev.currentTarget.dataset && ev.currentTarget.dataset.lfIntroMuted === '1') || (ev.currentTarget.dataset && ev.currentTarget.dataset.lfFallbackUnmuted !== '1')) {
+                                        enforceIntroMediaState();
+                                    }
                                     trySkipInitialSelo(ev.currentTarget);
                                 }
                             });
@@ -1141,8 +1226,17 @@ object Canal2Automation {
                                 if (window.__LF_INTRO_PLAYING || isExtractorMode()) {
                                     enforceIntroMediaState();
                                 } else {
+                                    if (Date.now() <= fallbackUnmuteUntil || (ev.currentTarget.dataset && ev.currentTarget.dataset.lfIntroMuted === '1') || (ev.currentTarget.dataset && ev.currentTarget.dataset.lfFallbackUnmuted !== '1')) {
+                                        enforceIntroMediaState();
+                                    }
                                     trySkipInitialSelo(ev.currentTarget);
                                     reportVideoAlive();
+                                }
+                            });
+                            v.addEventListener('volumechange', function(ev) {
+                                var mv = ev.currentTarget;
+                                if (mv && !isExtractorMode() && !window.__LF_INTRO_PLAYING && (mv.muted || mv.volume === 0) && Date.now() <= fallbackUnmuteUntil) {
+                                    unmuteMediaEl(mv);
                                 }
                             });
                             v.addEventListener('timeupdate', function(ev) {
@@ -1204,7 +1298,12 @@ object Canal2Automation {
                         var d = ev && ev.data;
                         if (!d || typeof d !== 'object') return;
                         if (d.type === 'LF_CANAL2_STATE') {
+                            var prevIntro1 = !!window.__LF_INTRO_PLAYING;
                             window.__LF_INTRO_PLAYING = !!d.introPlaying;
+                            if (prevIntro1 && !window.__LF_INTRO_PLAYING && !isExtractorMode()) {
+                                fallbackUnmuteUntil = Date.now() + 8000;
+                                fallbackUnmuteBtnClicks = 0;
+                            }
                             if (d.audioPref === 'original' || d.audioPref === 'pt') {
                                 var prefChanged = window.__LF_AUDIO_PREF !== d.audioPref;
                                 window.__LF_AUDIO_PREF = d.audioPref;
@@ -1215,7 +1314,12 @@ object Canal2Automation {
                             enforceIntroMediaState();
                             broadcastStateToIframes();
                         } else if (d.type === 'LF_CANAL2_INTRO_STATE') {
+                            var prevIntro2 = !!window.__LF_INTRO_PLAYING;
                             window.__LF_INTRO_PLAYING = !!d.active;
+                            if (prevIntro2 && !window.__LF_INTRO_PLAYING && !isExtractorMode()) {
+                                fallbackUnmuteUntil = Date.now() + 8000;
+                                fallbackUnmuteBtnClicks = 0;
+                            }
                             enforceIntroMediaState();
                             broadcastStateToIframes();
                         } else if (isControlFrame && d.type === 'LF_CANAL2_QUERY_STATE') {
