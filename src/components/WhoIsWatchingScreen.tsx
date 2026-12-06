@@ -9,12 +9,17 @@ import {
   Camera,
   AlertTriangle,
   User,
-  Users,
+  Settings,
+  ChevronRight,
+  Crown,
 } from 'lucide-react';
 import { useUserData } from '../context/UserDataContext';
 import { useNavigation } from '../context/NavigationContext';
-import { LOVEFLIX_PRESET_AVATARS, type AvatarOption } from '../utils/avatars';
+import { LOVEFLIX_PRESET_AVATARS } from '../utils/avatars';
 import type { UserProfileConfig } from '../context/UserDataContext';
+import { LoveflixWordmark } from './LoveflixWordmark';
+import profilesCinemaBg from '../assets/images/profiles_cinema_bg_1796592429801.jpg';
+import loginCinemaWide from '../assets/images/login_cinema_wide_1796554340250.jpg';
 
 export const WhoIsWatchingScreen: React.FC = () => {
   const {
@@ -133,64 +138,121 @@ export const WhoIsWatchingScreen: React.FC = () => {
   };
 
   return (
-    <div className="min-h-[100dvh] bg-[#080808] text-white flex flex-col justify-between items-center px-4 py-4 sm:py-8 relative overflow-hidden select-none">
-      {/* Glow de iluminação cinematográfica Love Flix */}
-      <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[380px] bg-[#E50914]/10 rounded-full blur-[160px] pointer-events-none" />
+    <div className="min-h-[100dvh] bg-[#050505] text-white flex flex-col justify-between items-center px-4 sm:px-6 py-4 sm:py-6 relative overflow-hidden select-none">
+      {/* Plano de fundo cinematográfico (mobile portrait & desktop wide) */}
+      <div className="fixed inset-0 pointer-events-none overflow-hidden">
+        <img
+          src={profilesCinemaBg}
+          alt=""
+          aria-hidden="true"
+          referrerPolicy="no-referrer"
+          className="md:hidden w-full h-full object-cover object-center opacity-85"
+        />
+        <img
+          src={loginCinemaWide}
+          alt=""
+          aria-hidden="true"
+          referrerPolicy="no-referrer"
+          className="hidden md:block w-full h-full object-cover object-center opacity-70"
+        />
+        <div className="absolute inset-0 bg-gradient-to-b from-[#050505]/70 via-[#050505]/45 to-[#050505]/90" />
+        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(5,5,5,0.22)_0%,rgba(5,5,5,0.86)_100%)]" />
+        <div className="absolute top-[42%] left-1/2 -translate-x-1/2 -translate-y-1/2 w-[380px] sm:w-[540px] h-[280px] bg-[#E50914]/12 rounded-full blur-[120px]" />
+      </div>
 
-      {/* Topo: Logo Love Flix */}
-      <header className="relative z-10 text-center pt-1 sm:pt-4">
-        <div className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
-          <span className="text-[#E50914]">LOVE</span> FLIX
+      {/* Topo: Logo Loveflix à esquerda + botão de engrenagem à direita */}
+      <header className="relative z-10 w-full max-w-5xl mx-auto flex items-center justify-between pt-1 sm:pt-2">
+        <div className="flex items-center">
+          <LoveflixWordmark className="w-[150px] sm:w-[180px] h-auto" />
         </div>
-        {currentAccount && (
-          <p className="text-[11px] text-[#777777] mt-1 font-medium">
-            Conta: <span className="text-white/80">{currentAccount.name}</span> ({currentAccount.email})
-          </p>
-        )}
+
+        <button
+          type="button"
+          onClick={() => setIsManaging((prev) => !prev)}
+          aria-label={isManaging ? 'Concluir gerenciamento de perfis' : 'Gerenciar perfis'}
+          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
+            isManaging
+              ? 'bg-[#E50914] border border-[#FF5864] text-white shadow-[0_0_20px_rgba(229,9,20,0.55)]'
+              : 'bg-[#120709]/85 border border-[#E50914]/70 text-white hover:border-[#FF253A] hover:bg-[#1E0A0D] shadow-[0_0_16px_rgba(229,9,20,0.26)]'
+          }`}
+        >
+          {isManaging ? <Check className="w-5 h-5" /> : <Settings className="w-5 h-5" />}
+        </button>
       </header>
 
       {/* Centro: Tela Quem está assistindo? */}
-      <main className="relative z-10 w-full max-w-3xl mx-auto my-auto flex flex-col items-center text-center py-4 sm:py-6">
+      <main className="relative z-10 w-full max-w-2xl mx-auto my-auto flex flex-col items-center text-center py-6 sm:py-8">
         {/* Título e Subtítulo */}
-        <div className="mb-6 sm:mb-10 space-y-1.5 sm:space-y-2">
-          <h1 className="font-display text-2xl sm:text-4xl md:text-5xl font-extrabold tracking-tight text-white animate-fade-in">
-            {isManaging ? 'Gerenciar perfis' : 'Quem está assistindo?'}
+        <div className="mb-8 sm:mb-10 space-y-2.5 animate-fade-in">
+          <h1 className="font-display text-[32px] sm:text-5xl font-extrabold leading-[1.08] tracking-tight text-white">
+            {isManaging ? (
+              <>
+                Gerenciar
+                <br />
+                <span className="text-[#E50914]">perfis</span>
+              </>
+            ) : (
+              <>
+                Quem está
+                <br />
+                <span className="text-[#E50914]">assistindo?</span>
+              </>
+            )}
           </h1>
-          <p className="text-xs sm:text-sm text-[#A1A1A1] max-w-md mx-auto">
-            {isManaging
-              ? 'Selecione um perfil para alterar o nome, o avatar ou excluí-lo.'
-              : 'Cada perfil tem suas próprias listas, favoritos, recomendações e histórico.'}
+          <p className="text-[13px] sm:text-sm text-[#CFCFD4] max-w-md mx-auto font-normal">
+            {isManaging ? (
+              <>
+                Selecione um perfil para <span className="text-[#FF3848] font-semibold">editar</span>
+              </>
+            ) : (
+              <>
+                Escolha seu perfil para <span className="text-[#FF3848] font-semibold">continuar</span>
+              </>
+            )}
           </p>
         </div>
 
-        {/* Grade de Perfis (2 colunas em mobile, 3 ou 4 em telas maiores) */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4 sm:gap-6 md:gap-8 justify-items-center items-start w-full max-w-2xl px-2">
+        {/* Perfis + Adicionar Perfil */}
+        <div className="flex flex-wrap items-start justify-center gap-5 sm:gap-7 w-full max-w-2xl px-2">
           {accountProfiles.map((p) => {
             return (
               <div
                 key={p.id}
-                className="flex flex-col items-center group cursor-pointer w-full max-w-[130px] sm:max-w-[150px]"
+                className="flex flex-col items-center group cursor-pointer w-[124px] sm:w-[144px]"
               >
                 <button
                   type="button"
                   onClick={() => handleProfileClick(p)}
-                  className="relative w-24 h-24 sm:w-32 sm:h-32 rounded-2xl overflow-hidden bg-[#181818] border-2 border-transparent group-hover:border-white transition-all duration-200 group-hover:scale-105 shadow-2xl focus:outline-none focus:ring-2 focus:ring-[#E50914] cursor-pointer"
+                  className="relative w-[124px] h-[124px] sm:w-[144px] sm:h-[144px] rounded-[22px] overflow-hidden bg-[#140A0C] border-[1.5px] border-[#FF253A]/85 group-hover:border-[#FF5263] shadow-[0_0_26px_rgba(229,9,20,0.44),inset_0_0_16px_rgba(229,9,20,0.14)] group-hover:shadow-[0_0_34px_rgba(229,9,20,0.65)] transition-all duration-200 group-hover:scale-[1.04] focus:outline-none focus:ring-2 focus:ring-[#E50914] cursor-pointer"
                   aria-label={`Selecionar perfil ${p.name}`}
                 >
                   <img
                     src={p.avatarSrc && p.avatarSrc.trim() ? p.avatarSrc : LOVEFLIX_PRESET_AVATARS[0].src}
                     alt={p.name}
+                    referrerPolicy="no-referrer"
                     className="w-full h-full object-cover"
                     onError={(e) => {
-                      // Fallback seguro caso imagem falhe
                       e.currentTarget.src = LOVEFLIX_PRESET_AVATARS[0].src;
                     }}
                   />
 
+                  {/* Sutil brilho interno na borda */}
+                  <div className="absolute inset-0 rounded-[22px] ring-1 ring-inset ring-white/10 pointer-events-none" />
+
+                  {/* Coroa dourada do perfil principal */}
+                  {p.isPrimary && !isManaging && (
+                    <div
+                      className="absolute top-2.5 right-2.5 pointer-events-none drop-shadow-[0_2px_6px_rgba(245,184,46,0.55)]"
+                      aria-hidden="true"
+                    >
+                      <Crown className="w-[18px] h-[18px] text-[#F5B82E] fill-[#F5B82E]" />
+                    </div>
+                  )}
+
                   {/* Overlay do Modo Gerenciamento com ícone de lápis */}
                   {isManaging && (
-                    <div className="absolute inset-0 bg-black/60 backdrop-blur-[1px] flex items-center justify-center transition-all group-hover:bg-black/45">
-                      <div className="w-10 h-10 rounded-full bg-black/80 border border-white/50 text-white flex items-center justify-center shadow-lg group-hover:scale-110 transition-transform">
+                    <div className="absolute inset-0 bg-black/65 backdrop-blur-[1px] flex items-center justify-center transition-all group-hover:bg-black/45">
+                      <div className="w-10 h-10 rounded-full bg-black/85 border border-[#FF253A]/80 text-white flex items-center justify-center shadow-lg group-hover:scale-110 transition-transform">
                         <Edit3 className="w-5 h-5 text-white" />
                       </div>
                     </div>
@@ -198,7 +260,7 @@ export const WhoIsWatchingScreen: React.FC = () => {
                 </button>
 
                 {/* Nome do Perfil */}
-                <span className="mt-3 text-xs sm:text-sm font-medium text-white/80 group-hover:text-white transition-colors truncate w-full text-center">
+                <span className="mt-3 text-[15px] sm:text-base font-bold text-white group-hover:text-[#FF4D5E] transition-colors truncate w-full text-center">
                   {p.name}
                 </span>
               </div>
@@ -207,50 +269,46 @@ export const WhoIsWatchingScreen: React.FC = () => {
 
           {/* Opção de Adicionar Novo Perfil (quando houver menos de 4) */}
           {accountProfiles.length < 4 && (
-            <div className="flex flex-col items-center group cursor-pointer w-full max-w-[130px] sm:max-w-[150px]">
+            <div className="flex flex-col items-center group cursor-pointer w-[124px] sm:w-[144px]">
               <button
                 type="button"
                 onClick={handleOpenCreate}
-                className="w-24 h-24 sm:w-32 sm:h-32 rounded-2xl border-2 border-dashed border-white/20 hover:border-white/60 bg-white/[0.03] hover:bg-white/[0.08] transition-all duration-200 group-hover:scale-105 flex flex-col items-center justify-center gap-1 text-[#888888] group-hover:text-white focus:outline-none focus:ring-2 focus:ring-[#E50914] cursor-pointer"
+                className="w-[124px] h-[124px] sm:w-[144px] sm:h-[144px] rounded-[22px] border border-white/15 hover:border-[#E50914]/65 bg-[#160D0F]/90 hover:bg-[#1F1013] shadow-[0_12px_28px_rgba(0,0,0,0.6)] transition-all duration-200 group-hover:scale-[1.04] flex items-center justify-center text-[#9E9B9D] group-hover:text-white focus:outline-none focus:ring-2 focus:ring-[#E50914] cursor-pointer"
                 aria-label="Adicionar novo perfil"
               >
-                <div className="w-10 h-10 rounded-full bg-white/[0.06] group-hover:bg-white/[0.12] flex items-center justify-center transition-colors">
-                  <Plus className="w-6 h-6 text-white/80 group-hover:text-white" />
-                </div>
+                <Plus className="w-8 h-8 stroke-[2.2] text-[#9E9B9D] group-hover:text-white transition-colors" />
               </button>
-              <span className="mt-3 text-xs sm:text-sm font-medium text-[#888888] group-hover:text-white transition-colors truncate w-full text-center">
-                Adicionar perfil
+              <span className="mt-3 text-[13px] sm:text-sm font-medium text-[#CFCFD4] group-hover:text-white transition-colors leading-tight text-center">
+                Adicionar
+                <br className="sm:hidden" /> perfil
               </span>
             </div>
           )}
         </div>
 
-        {/* Informação sobre limite de perfis */}
-        <div className="mt-6 text-[11px] text-[#666666] flex items-center gap-1.5">
-          <Users className="w-3.5 h-3.5 text-[#888888]" />
-          <span>
-            {accountProfiles.length} de 4 perfis utilizados nesta conta
-          </span>
-        </div>
-
-        {/* Botão de Alternar Modo: Gerenciar Perfis / Concluir */}
-        <div className="mt-6 sm:mt-10 flex flex-col items-center gap-3.5 sm:gap-4">
+        {/* Botão de Alternar Modo: Gerenciar perfis / Concluir */}
+        <div className="mt-9 sm:mt-11 w-full flex flex-col items-center gap-3.5">
           {isManaging ? (
             <button
               type="button"
               onClick={() => setIsManaging(false)}
-              className="px-8 py-2.5 rounded-xl bg-white hover:bg-white/90 text-black text-xs sm:text-sm font-bold uppercase tracking-wider transition-all shadow-lg active:scale-95 cursor-pointer flex items-center gap-2"
+              className="w-full max-w-[300px] h-[50px] rounded-full border border-[#FF4F5A]/55 bg-gradient-to-r from-[#FF1E2D] via-[#D80814] to-[#9E040C] hover:brightness-110 text-white text-[15px] font-bold transition-all shadow-[0_0_24px_rgba(229,9,20,0.42)] active:scale-[0.98] cursor-pointer flex items-center justify-center gap-2"
             >
-              <Check className="w-4 h-4" />
+              <Check className="w-[18px] h-[18px]" />
               <span>Concluir</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={() => setIsManaging(true)}
-              className="px-6 py-2 rounded-xl border border-white/25 hover:border-white text-white/80 hover:text-white text-xs sm:text-sm font-semibold tracking-wider uppercase transition-all bg-transparent hover:bg-white/[0.04] active:scale-95 cursor-pointer"
+              className="w-full max-w-[300px] h-[50px] rounded-full border border-[#9E161E]/90 bg-[#0D0607]/85 hover:bg-[#1A090C] hover:border-[#FF253A] px-5 text-white text-[15px] font-semibold transition-all shadow-[0_0_22px_rgba(229,9,20,0.2)] active:scale-[0.98] cursor-pointer flex items-center justify-between"
             >
-              Gerenciar perfis
+              <span className="w-4 shrink-0" aria-hidden="true" />
+              <span className="flex items-center gap-2.5">
+                <Settings className="w-[18px] h-[18px] text-white/95" />
+                <span>Gerenciar perfis</span>
+              </span>
+              <ChevronRight className="w-4 h-4 text-white/80 shrink-0" />
             </button>
           )}
 
@@ -258,17 +316,17 @@ export const WhoIsWatchingScreen: React.FC = () => {
           <button
             type="button"
             onClick={logout}
-            className="text-xs text-[#777777] hover:text-[#FF253A] flex items-center gap-1.5 transition-colors cursor-pointer pt-2"
+            className="text-xs text-[#8C898E] hover:text-[#FF3848] flex items-center gap-1.5 transition-colors cursor-pointer pt-1"
           >
             <LogOut className="w-3.5 h-3.5" />
-            <span>Sair da conta ({currentAccount?.email})</span>
+            <span>Sair da conta{currentAccount?.email ? ` (${currentAccount.email})` : ''}</span>
           </button>
         </div>
       </main>
 
       {/* Rodapé discreto */}
-      <footer className="relative z-10 text-center py-2 text-[11px] text-white/30 tracking-wider">
-        <span className="text-[#E50914]/50 font-bold">LOVE</span> FLIX • Experiência Multiperfil
+      <footer className="relative z-10 text-center py-1.5 text-[11px] text-white/35 tracking-wider">
+        <span>{accountProfiles.length} de 4 perfis ativos</span>
       </footer>
 
       {/* =========================================================================

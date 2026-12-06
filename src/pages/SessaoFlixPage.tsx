@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   Check,
+  ChevronRight,
   Clapperboard,
   Copy,
   Flame,
   Loader2,
+  LogIn,
   LogOut,
   Minimize2,
   Play,
@@ -20,6 +22,9 @@ import {
   X,
   Users,
 } from 'lucide-react';
+import sessaoHeroCinema from '../assets/images/sessao_hero_cinema_1796592430502.jpg';
+import profilesCinemaBg from '../assets/images/profiles_cinema_bg_1796592429801.jpg';
+import loginCinemaBg from '../assets/images/login_cinema_bg_1796554340776.jpg';
 import { useExternalRoom } from '../context/ExternalRoomContext';
 import { useNavigation } from '../context/NavigationContext';
 import { useUserData } from '../context/UserDataContext';
@@ -2733,44 +2738,87 @@ export const SessaoFlixPage: React.FC = () => {
   }
 
   // =========================================================================
-  // VIEW D: INITIAL TWO-BUTTON STATE (Clean & Direct, exactly as requested)
-  // - "Abrir uma sala"
+  // VIEW D: INITIAL TWO-BUTTON STATE
+  // - "Criar uma sala"
   // - "Entrar em uma"
   // =========================================================================
   return (
-    <div className="min-h-[75vh] flex items-center justify-center px-4 sm:px-6 py-12 max-w-xl mx-auto">
-      <div className="w-full space-y-6 text-center">
-        {/* Simple Title */}
-        <div className="space-y-2">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#E50914]/10 border border-[#E50914]/20 text-[#E50914] text-xs font-bold">
-            <Radio className="w-3.5 h-3.5 animate-pulse" />
-            <span>Sessão Flix</span>
-          </div>
-          <h1 className="font-display text-2xl sm:text-3xl font-black text-white tracking-tight">
-            Assista Junto em Tempo Real
-          </h1>
+    <div className="relative min-h-[calc(100dvh-110px)] flex flex-col items-center justify-center px-4 sm:px-6 pt-2 pb-28 overflow-hidden select-none">
+      {/* Plano de fundo cinematográfico sutil integrado ao tema escuro do app */}
+      <div className="absolute inset-0 pointer-events-none overflow-hidden">
+        <img
+          src={profilesCinemaBg}
+          alt=""
+          aria-hidden="true"
+          referrerPolicy="no-referrer"
+          className="w-full h-full object-cover object-center opacity-35 md:opacity-25"
+        />
+        <img
+          src={loginCinemaBg}
+          alt=""
+          aria-hidden="true"
+          referrerPolicy="no-referrer"
+          className="w-full h-full object-cover object-bottom opacity-45 md:opacity-25 [mask-image:linear-gradient(to_top,black_0%,rgba(0,0,0,0.45)_22%,transparent_48%)]"
+        />
+        <div className="absolute inset-0 bg-gradient-to-b from-[#080808] via-[#080808]/30 to-[#080808]" />
+        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(8,8,8,0.1)_0%,rgba(8,8,8,0.88)_100%)]" />
+      </div>
+
+      <div className="relative z-10 w-full max-w-[340px] sm:max-w-[380px] mx-auto space-y-5 text-center">
+        {/* Arte principal: Coração Play 3D + Claquete + Fita de Cinema */}
+        <div className="relative w-[225px] sm:w-[270px] mx-auto -mb-2 pointer-events-none select-none">
+          <div className="absolute inset-4 rounded-full bg-[#E50914]/25 blur-3xl" />
+          <img
+            src={sessaoHeroCinema}
+            alt="Sessão Flix"
+            referrerPolicy="no-referrer"
+            className="relative w-full h-auto object-contain mix-blend-lighten [mask-image:radial-gradient(ellipse_at_center,black_58%,transparent_96%)]"
+            onError={(e) => {
+              e.currentTarget.classList.add('hidden');
+            }}
+          />
         </div>
 
-        {/* Two Main Direct Options */}
-        <div className="space-y-3 pt-2">
-          {/* Button 1: Abrir uma sala */}
+        {/* Título e Subtítulo */}
+        <div className="space-y-2.5">
+          <h1 className="font-display text-[28px] sm:text-4xl font-extrabold leading-[1.12] tracking-tight text-white">
+            Assista Junto em
+            <br />
+            <span className="text-[#E50914]">Tempo Real</span>
+          </h1>
+          <p className="text-[13px] sm:text-sm text-[#B8B8BC] max-w-[290px] mx-auto leading-snug">
+            Convide seus amigos e curtam seus filmes e séries juntos!
+          </p>
+        </div>
+
+        {/* Botões principais em cápsula */}
+        <div className="w-full max-w-[300px] sm:max-w-[320px] mx-auto space-y-3 pt-1">
+          {/* Button 1: Criar uma sala */}
           <button
             type="button"
             onClick={() => setFlowState('search')}
-            className="w-full h-14 rounded-2xl bg-[#E50914] hover:bg-[#FF253A] text-white text-base font-extrabold flex items-center justify-center gap-2.5 shadow-xl transition-transform active:scale-95 cursor-pointer"
+            className="w-full h-[50px] rounded-full border border-[#FF4F5A]/55 bg-gradient-to-r from-[#FF1E2D] via-[#D80814] to-[#9E040C] hover:brightness-110 px-5 text-white text-[15px] font-bold flex items-center justify-between shadow-[0_0_26px_rgba(229,9,20,0.44)] transition-all active:scale-[0.98] cursor-pointer"
           >
-            <Play className="w-5 h-5 fill-current" />
-            <span>Abrir uma sala</span>
+            <span className="w-4 shrink-0" aria-hidden="true" />
+            <span className="flex items-center gap-2.5">
+              <Users className="w-5 h-5 text-white" />
+              <span>Criar uma sala</span>
+            </span>
+            <ChevronRight className="w-4 h-4 text-white/85 shrink-0" />
           </button>
 
           {/* Button 2: Entrar em uma */}
           <button
             type="button"
             onClick={() => setFlowState(flowState === 'join' ? 'initial' : 'join')}
-            className="w-full h-14 rounded-2xl bg-[#161616] hover:bg-[#202020] border border-white/15 text-white text-base font-extrabold flex items-center justify-center gap-2.5 transition-transform active:scale-95 cursor-pointer"
+            className="w-full h-[50px] rounded-full border border-[#96141C]/90 bg-[#0D0607]/85 hover:bg-[#1A090C] hover:border-[#FF253A] px-5 text-white text-[15px] font-semibold flex items-center justify-between shadow-[0_0_18px_rgba(229,9,20,0.16)] transition-all active:scale-[0.98] cursor-pointer"
           >
-            <Users className="w-5 h-5 text-[#E50914]" />
-            <span>Entrar em uma</span>
+            <span className="w-4 shrink-0" aria-hidden="true" />
+            <span className="flex items-center gap-2.5">
+              <LogIn className="w-5 h-5 text-white/95" />
+              <span>Entrar em uma</span>
+            </span>
+            <ChevronRight className="w-4 h-4 text-white/80 shrink-0" />
           </button>
         </div>
 
@@ -2778,9 +2826,9 @@ export const SessaoFlixPage: React.FC = () => {
         {flowState === 'join' && (
           <form
             onSubmit={handleJoinExistingRoom}
-            className="p-5 rounded-2xl bg-[#121212] border border-white/10 space-y-3 text-left"
+            className="p-5 rounded-2xl bg-[#110A0B]/95 border border-[#96141C]/50 shadow-[0_14px_34px_rgba(0,0,0,0.75)] space-y-3 text-left animate-fade-in"
           >
-            <label className="text-xs font-bold text-white/80 block">
+            <label className="text-xs font-bold text-white/85 block">
               Digite o código da sala:
             </label>
             <div className="flex gap-2">
@@ -2793,12 +2841,12 @@ export const SessaoFlixPage: React.FC = () => {
                   if (joinError) setJoinError(null);
                 }}
                 placeholder="Ex: FLIX-4829"
-                className="flex-1 h-12 px-4 rounded-xl bg-[#1A1A1A] border border-white/15 text-sm font-mono font-bold text-white placeholder:text-[#A1A1A1]/50 focus:border-[#E50914] focus:outline-none tracking-wider uppercase"
+                className="flex-1 h-11 px-4 rounded-xl bg-[#181012] border border-white/15 text-sm font-mono font-bold text-white placeholder:text-[#A1A1A1]/50 focus:border-[#E50914] focus:outline-none tracking-wider uppercase"
               />
               <button
                 type="submit"
                 disabled={!inputRoomCode.trim() || isSubmitting || connecting}
-                className="px-5 h-12 rounded-xl bg-[#E50914] hover:bg-[#FF253A] text-white text-xs font-extrabold disabled:opacity-40 transition-transform active:scale-95 cursor-pointer flex items-center justify-center shrink-0"
+                className="px-5 h-11 rounded-xl bg-gradient-to-r from-[#FF1E2D] to-[#C80612] hover:brightness-110 text-white text-xs font-extrabold disabled:opacity-40 transition-all active:scale-95 cursor-pointer flex items-center justify-center shrink-0"
               >
                 {isSubmitting || connecting ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
