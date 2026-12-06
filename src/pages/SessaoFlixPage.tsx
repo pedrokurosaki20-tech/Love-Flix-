@@ -154,6 +154,10 @@ export const SessaoFlixPage: React.FC = () => {
   const [nativeRetryNonce, setNativeRetryNonce] = useState(0);
   const [isParticipantsOpen, setIsParticipantsOpen] = useState(false);
   const [isStageFullscreen, setIsStageFullscreen] = useState(false);
+  const [isLandscapeViewport, setIsLandscapeViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth > window.innerHeight : false
+  );
+  const [fullscreenChatNoticeVisible, setFullscreenChatNoticeVisible] = useState(false);
   const [roomIframeFillZoom, setRoomIframeFillZoom] = useState(false);
   const [remoteSyncNotice, setRemoteSyncNotice] = useState<string | null>(null);
   const [nativeCapturedStream, setNativeCapturedStream] =
@@ -189,6 +193,9 @@ export const SessaoFlixPage: React.FC = () => {
   const lastHostHeartbeatSentAtRef = useRef<number>(0);
   const suppressOutgoingSyncUntilRef = useRef<number>(0);
   const remoteNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chatNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seenChatMsgIdsRef = useRef<Set<string>>(new Set());
+  const chatRoomHydratedIdRef = useRef<string | null>(null);
   const attemptedAutoRoomRef = useRef<string | null>(null);
 
   const isStageFullscreenRef = useRef(false);
@@ -240,6 +247,98 @@ export const SessaoFlixPage: React.FC = () => {
       document.removeEventListener('fullscreenchange', syncFsState);
       document.removeEventListener('webkitfullscreenchange', syncFsState);
       window.removeEventListener('loveflix:native-fullscreen-changed', onNativeFsChanged);
+    };
+  }, []);
+
+  // Track landscape vs portrait viewport so fullscreen chat alert never appears in vertical/portrait mode
+  useEffect(() => {
+    const syncOrientation = () => {
+      setIsLandscapeViewport(window.innerWidth > window.innerHeight);
+    };
+    syncOrientation();
+    let delayedTimer: ReturnType<typeof setTimeout> | null = null;
+    const onOrientationChange = () => {
+      syncOrientation();
+      if (delayedTimer) clearTimeout(delayedTimer);
+      delayedTimer = setTimeout(syncOrientation, 150);
+    };
+    window.addEventListener('resize', syncOrientation);
+    window.addEventListener('orientationchange', onOrientationChange);
+    document.addEventListener('fullscreenchange', syncOrientation);
+    document.addEventListener('webkitfullscreenchange', syncOrientation);
+    return () => {
+      if (delayedTimer) clearTimeout(delayedTimer);
+      window.removeEventListener('resize', syncOrientation);
+      window.removeEventListener('orientationchange', onOrientationChange);
+      document.removeEventListener('fullscreenchange', syncOrientation);
+      document.removeEventListener('webkitfullscreenchange', syncOrientation);
+    };
+  }, []);
+
+  // Hide chat alert immediately if leaving fullscreen, rotating to portrait, or disconnecting
+  useEffect(() => {
+    if (!isConnected || !isStageFullscreen || !isLandscapeViewport) {
+      if (chatNoticeTimerRef.current) {
+        clearTimeout(chatNoticeTimerRef.current);
+        chatNoticeTimerRef.current = null;
+      }
+      setFullscreenChatNoticeVisible(false);
+      try {
+        window.LoveFlixNative?.hideSessaoFlixChatNotice?.();
+      } catch {}
+    }
+  }, [isConnected, isStageFullscreen, isLandscapeViewport]);
+
+  // Trigger non-interactive top-right alert on incoming room chat message ONLY during landscape fullscreen
+  useEffect(() => {
+    if (!isConnected || !roomId) {
+      chatRoomHydratedIdRef.current = null;
+      seenChatMsgIdsRef.current.clear();
+      return;
+    }
+
+    if (chatRoomHydratedIdRef.current !== roomId) {
+      chatRoomHydratedIdRef.current = roomId;
+      seenChatMsgIdsRef.current = new Set(chatMessages.map((m) => m.id));
+      return;
+    }
+
+    const newlyArrived = chatMessages.filter((m) => !seenChatMsgIdsRef.current.has(m.id));
+    if (newlyArrived.length === 0) return;
+
+    for (const m of newlyArrived) {
+      seenChatMsgIdsRef.current.add(m.id);
+    }
+
+    if (!isStageFullscreen || !isLandscapeViewport) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    const hasIncomingViewerMessage = newlyArrived.some(
+      (m) =>
+        m.peerId !== peerId &&
+        m.peerId !== 'system:notice' &&
+        !isSessionWelcomeMessage(m.text) &&
+        nowMs - m.createdAtMs < 30_000
+    );
+
+    if (hasIncomingViewerMessage) {
+      setFullscreenChatNoticeVisible(true);
+      try {
+        window.LoveFlixNative?.showSessaoFlixChatNotice?.();
+      } catch {}
+      if (chatNoticeTimerRef.current) clearTimeout(chatNoticeTimerRef.current);
+      chatNoticeTimerRef.current = setTimeout(() => {
+        setFullscreenChatNoticeVisible(false);
+        chatNoticeTimerRef.current = null;
+      }, 4500);
+    }
+  }, [chatMessages, isConnected, isLandscapeViewport, isStageFullscreen, peerId, roomId]);
+
+  useEffect(() => {
+    return () => {
+      if (chatNoticeTimerRef.current) clearTimeout(chatNoticeTimerRef.current);
     };
   }, []);
 
@@ -2076,6 +2175,42 @@ export const SessaoFlixPage: React.FC = () => {
                       >
                         <Minimize2 className="h-3.5 w-3.5" />
                       </button>
+                    </div>
+                  )}
+                  {fullscreenChatNoticeVisible && isStageFullscreen && isLandscapeViewport && (
+                    <div
+                      aria-hidden="true"
+                      className={`pointer-events-none select-none absolute right-3.5 sm:right-5 z-[60] flex max-w-[calc(100%-28px)] items-center gap-3 rounded-2xl border border-[#E50914]/70 bg-[#120A0C]/88 px-3.5 py-2.5 shadow-[0_14px_34px_rgba(0,0,0,0.75)] backdrop-blur-md animate-fade-in ${
+                        currentChannel !== 1 && !isUsingCustomNativePlayer
+                          ? 'top-14 sm:top-14'
+                          : 'top-3.5 sm:top-4'
+                      }`}
+                    >
+                      <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#E50914]/40 bg-[#4A0D14]/90">
+                        <svg
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          xmlns="http://www.w3.org/2000/svg"
+                          className="h-[18px] w-[18px]"
+                        >
+                          <path
+                            d="M4 6.5C4 5.12 5.12 4 6.5 4H17.5C18.88 4 20 5.12 20 6.5V14.5C20 15.88 18.88 17 17.5 17H9.2L5.3 20.1C4.77 20.52 4 20.14 4 19.47V6.5Z"
+                            fill="#FFFFFF"
+                          />
+                          <circle cx="8.5" cy="10.5" r="1.2" fill="#4A0D14" />
+                          <circle cx="12" cy="10.5" r="1.2" fill="#4A0D14" />
+                          <circle cx="15.5" cy="10.5" r="1.2" fill="#4A0D14" />
+                        </svg>
+                        <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border border-[#120A0C] bg-[#FF1F33] shadow-[0_0_8px_#FF1F33]" />
+                      </div>
+                      <div className="min-w-0 pr-0.5 text-left">
+                        <p className="truncate text-[12.5px] sm:text-[13px] font-bold leading-tight text-white">
+                          Você recebeu uma mensagem!
+                        </p>
+                        <p className="mt-0.5 truncate text-[11px] font-normal leading-tight text-white/65">
+                          De outro espectador na sala
+                        </p>
+                      </div>
                     </div>
                   )}
                   {!effectiveIsPlayingIntro &&

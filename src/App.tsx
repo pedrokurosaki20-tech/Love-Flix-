@@ -116,30 +116,10 @@ const AppWorkspace: React.FC = () => {
     }
 
     return (
-      <div className="min-h-[100dvh] bg-[#080808] text-white flex flex-col justify-center items-center px-4 py-6 relative overflow-hidden">
-        {/* Glow de iluminação cinematográfica */}
-        <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[520px] h-[340px] bg-[#E50914]/10 rounded-full blur-[140px] pointer-events-none" />
-
-        {/* Marca no topo */}
-        <div className="mb-6 text-center relative z-10">
-          <div className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white select-none">
-            <span className="text-[#E50914]">LOVE</span> FLIX
-          </div>
-        </div>
-
-        {/* Card de Autenticação */}
-        <div className="relative z-10 w-full max-w-md animate-fade-in">
-          <AuthCard />
-        </div>
-
-        {/* Rodapé discreto */}
-        <footer className="mt-8 text-center relative z-10">
-          <span className="font-display text-xs font-bold text-white/40 tracking-wider">
-            <span className="text-[#E50914]/60">LOVE</span> FLIX
-          </span>
-        </footer>
+      <>
+        <AuthCard />
         <ToastStack />
-      </div>
+      </>
     );
   }
 

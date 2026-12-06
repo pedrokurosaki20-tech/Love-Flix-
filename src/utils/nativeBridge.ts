@@ -66,6 +66,8 @@ export interface LoveFlixNativeBridge {
   setCanal2IntroActive?: (introPlaying: boolean) => void;
   setNativeFullscreen?: (fullscreen: boolean) => void;
   closeCanal2?: () => void;
+  showSessaoFlixChatNotice?: () => void;
+  hideSessaoFlixChatNotice?: () => void;
 }
 
 declare global {

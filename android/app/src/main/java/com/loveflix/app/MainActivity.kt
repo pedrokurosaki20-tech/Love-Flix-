@@ -3,6 +3,7 @@ package com.loveflix.app
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.net.Uri
@@ -64,6 +65,9 @@ class MainActivity : AppCompatActivity() {
     private var isInitialPageFinished = false
     private var splashPausedPositionMs = 0
     private val splashSafetyHandler = Handler(Looper.getMainLooper())
+    private val chatNoticeHideRunnable = Runnable {
+        binding.sessaoFlixChatNoticeOverlay.visibility = View.GONE
+    }
 
     // Dedicated Native Canal 2 & 3 Extractor / Fallback Player State
     private val nativeStreamProxy = NativeStreamProxy()
@@ -362,6 +366,10 @@ class MainActivity : AppCompatActivity() {
 
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 configureSystemBars(fullscreen = true)
+                binding.webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('loveflix:native-fullscreen-changed', { detail: { fullscreen: true } }));",
+                    null
+                )
             }
 
             override fun onHideCustomView() {
@@ -774,6 +782,8 @@ class MainActivity : AppCompatActivity() {
         canal2PrewarmOnly = false
         stopExtractorWebViewOnly()
         binding.canal2Container.passThroughTouches = false
+        splashSafetyHandler.removeCallbacks(chatNoticeHideRunnable)
+        binding.sessaoFlixChatNoticeOverlay.visibility = View.GONE
     }
 
     private fun isIgnoredStaticAssetPath(pathLower: String): Boolean {
@@ -1128,6 +1138,32 @@ class MainActivity : AppCompatActivity() {
                 closeCanal2Native()
             }
         }
+
+        @JavascriptInterface
+        fun showSessaoFlixChatNotice() {
+            runOnUiThread {
+                val isLandscape =
+                    resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                val nativeOverlayActive = customFullscreenView != null ||
+                    (canal2Active &&
+                        binding.canal2Container.visibility == View.VISIBLE &&
+                        !binding.canal2Container.passThroughTouches)
+                if (!isLandscape || !nativeOverlayActive) return@runOnUiThread
+
+                splashSafetyHandler.removeCallbacks(chatNoticeHideRunnable)
+                binding.sessaoFlixChatNoticeOverlay.visibility = View.VISIBLE
+                binding.sessaoFlixChatNoticeOverlay.bringToFront()
+                splashSafetyHandler.postDelayed(chatNoticeHideRunnable, 4500L)
+            }
+        }
+
+        @JavascriptInterface
+        fun hideSessaoFlixChatNotice() {
+            runOnUiThread {
+                splashSafetyHandler.removeCallbacks(chatNoticeHideRunnable)
+                binding.sessaoFlixChatNoticeOverlay.visibility = View.GONE
+            }
+        }
     }
 
     private inner class Canal2JsBridge {
@@ -1434,6 +1470,12 @@ class MainActivity : AppCompatActivity() {
 
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         configureSystemBars(fullscreen = false)
+        splashSafetyHandler.removeCallbacks(chatNoticeHideRunnable)
+        binding.sessaoFlixChatNoticeOverlay.visibility = View.GONE
+        binding.webView.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('loveflix:native-fullscreen-changed', { detail: { fullscreen: false } }));",
+            null
+        )
 
         if (canal2Active) {
             applyCanal2Bounds(canal2LastBoundsJson)
