@@ -16,8 +16,8 @@ import {
 } from 'lucide-react';
 import { useUserData } from '../context/UserDataContext';
 import { LoveflixWordmark } from './LoveflixWordmark';
-import loginCinemaBg from '../assets/images/login_cinema_bg_1796517971892.jpg';
-import loginCinemaWide from '../assets/images/login_cinema_wide_1796517971923.jpg';
+import loginCinemaBg from '../assets/images/login_cinema_bg_1796554340776.jpg';
+import loginCinemaWide from '../assets/images/login_cinema_wide_1796554340250.jpg';
 
 interface AuthCardProps {
   initialMode?: 'login' | 'register';
@@ -640,6 +640,7 @@ export const AuthCard: React.FC<AuthCardProps> = ({
           src={loginCinemaBg}
           alt=""
           aria-hidden="true"
+          referrerPolicy="no-referrer"
           className="pointer-events-none select-none absolute inset-0 h-full w-full object-cover opacity-55"
         />
         <div
@@ -670,12 +671,14 @@ export const AuthCard: React.FC<AuthCardProps> = ({
         src={loginCinemaBg}
         alt=""
         aria-hidden="true"
+        referrerPolicy="no-referrer"
         className="pointer-events-none select-none fixed inset-0 h-full w-full object-cover md:hidden"
       />
       <img
         src={loginCinemaWide}
         alt=""
         aria-hidden="true"
+        referrerPolicy="no-referrer"
         className="pointer-events-none select-none fixed inset-0 hidden h-full w-full object-cover md:block"
       />
 
