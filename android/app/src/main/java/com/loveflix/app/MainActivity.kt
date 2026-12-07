@@ -71,7 +71,7 @@ class MainActivity : AppCompatActivity() {
 
     // Dedicated Native Canal 2 & 3 Extractor / Fallback Player State
     private val nativeStreamProxy = NativeStreamProxy()
-    private val streamProbeExecutor = Executors.newFixedThreadPool(4)
+    private val streamProbeExecutor = Executors.newFixedThreadPool(8)
 
     @Volatile
     private var canal2Active = false
@@ -768,6 +768,10 @@ class MainActivity : AppCompatActivity() {
         binding.canal2Container.visibility = View.GONE
         binding.canal2FloatingControls.visibility = View.GONE
         try {
+            binding.canal2WebView.evaluateJavascript(
+                "(function(){document.querySelectorAll('video,audio').forEach(function(m){try{m.muted=true;m.pause();m.removeAttribute('src');m.load();}catch(e){}});})();",
+                null
+            )
             binding.canal2WebView.stopLoading()
             binding.canal2WebView.loadUrl("about:blank")
         } catch (_: Exception) {

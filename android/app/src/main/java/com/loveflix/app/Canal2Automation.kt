@@ -222,7 +222,7 @@ object Canal2Automation {
                             channelNum = bCh.getChannel() || 2;
                         }
                     } catch (e) {}
-                    var SELO_SKIP_SECONDS = (channelNum === 2 || host.indexOf('superflix') !== -1) ? 10 : 0;
+                    var SELO_SKIP_SECONDS = (channelNum === 2 || host.indexOf('superflix') !== -1) ? 15 : 0;
 
                     function isExtractorMode() {
                         try {

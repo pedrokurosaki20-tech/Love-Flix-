@@ -1363,7 +1363,7 @@ export const StreamingPlayerModal: React.FC = () => {
           subPref: preferredSubtitles,
           qualityPref: preferredQuality,
           trimStart:
-            activePlayer.channel === 2 && !nativeCapturedStream.bumperStripped ? '10' : '0',
+            activePlayer.channel === 2 && !nativeCapturedStream.bumperStripped ? '14.5' : '0',
         });
         if (nativeCapturedStream.subtitles?.length) {
           nativeParams.set('subs', JSON.stringify(nativeCapturedStream.subtitles));

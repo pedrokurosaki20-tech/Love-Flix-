@@ -1235,8 +1235,8 @@ export function renderDirectVideoHtml(
         });
       }
 
-      const MIN_START_BUFFER_SEC = 2.5;
-      const MIN_REBUFFER_SEC = 4;
+      const MIN_START_BUFFER_SEC = 1.5;
+      const MIN_REBUFFER_SEC = 2.0;
 
       let initialCushionDone = false;
       let gatePaused = false;
@@ -1285,7 +1285,7 @@ export function renderDirectVideoHtml(
           ((track && track.name) || '')
         ).toLowerCase();
         return (
-          /\\b(por|pt|pt-br)\\b/.test(s) ||
+          /\\b(por|pt|pt-br|pt_br|pt-pt|pb|dub)\\b/.test(s) ||
           s.includes('portug') ||
           s.includes('dublado') ||
           s.includes('brasil')
@@ -1444,16 +1444,36 @@ export function renderDirectVideoHtml(
         return Math.max(trim, Math.min(dur, Number.isFinite(rawSec) ? rawSec : trim));
       };
 
-      const enforceTrimFloor = () => {
+      const isTrimPositionReached = () => {
         const trim = getEffectiveTrimStart();
-        if (trim > 0 && video.readyState >= 1 && (video.currentTime || 0) < trim - 0.15) {
-          applyingInternalTrimSeek = true;
-          try { video.currentTime = trim; } catch { applyingInternalTrimSeek = false; }
-        }
-        if (!trimRevealDone && (trim === 0 || (video.currentTime || 0) >= trim - 0.25)) {
+        if (trim <= 0) return true;
+        return (
+          video.readyState >= 2 &&
+          !video.seeking &&
+          (video.currentTime || 0) >= trim - 0.1
+        );
+      };
+
+      const revealTrimVideoIfReady = () => {
+        if (trimRevealDone) return true;
+        if (isTrimPositionReached()) {
           trimRevealDone = true;
           video.style.opacity = '1';
+          return true;
         }
+        return false;
+      };
+
+      const enforceTrimFloor = () => {
+        const trim = getEffectiveTrimStart();
+        if (trim > 0 && video.readyState >= 1 && (video.currentTime || 0) < trim - 0.1) {
+          if (!video.seeking) {
+            applyingInternalTrimSeek = true;
+            try { video.currentTime = trim; } catch { applyingInternalTrimSeek = false; }
+          }
+          return;
+        }
+        revealTrimVideoIfReady();
       };
 
       const isEmbeddedInParent = Boolean(window.parent && window.parent !== window);
@@ -1503,12 +1523,25 @@ export function renderDirectVideoHtml(
         return bestAhead;
       };
 
+      let lastSeekKickAt = 0;
+
+      const findNextBufferedStartNear = (ct) => {
+        const buf = video.buffered;
+        for (let i = 0; i < buf.length; i++) {
+          const s = buf.start(i);
+          if (s > ct + 0.08 && s - ct <= 3.5) {
+            return s + 0.05;
+          }
+        }
+        return -1;
+      };
+
       const enterBufferGate = () => {
         if (holdingForIntro || gatePaused || userPaused || video.ended || streamEnded) return;
         gatePaused = true;
         gateStartedAt = Date.now();
         showSpinner();
-        if (!playPending && !video.paused) {
+        if (!playPending && !video.paused && !video.seeking) {
           try { video.pause(); } catch {}
         }
       };
@@ -1552,12 +1585,26 @@ export function renderDirectVideoHtml(
         const ahead = getBufferedAhead();
         const waitedMs = Date.now() - gateStartedAt;
         const targetSec = initialCushionDone ? MIN_REBUFFER_SEC : MIN_START_BUFFER_SEC;
+
+        // If stopped on a small PTS/keyframe hole after seeking, step cleanly onto buffered range
+        if (ahead < 0.25 && waitedMs > 1600) {
+          const ct = video.currentTime || 0;
+          const jumpTo = findNextBufferedStartNear(ct);
+          if (jumpTo > ct) {
+            try { video.currentTime = clampRawTime(jumpTo); } catch {}
+          } else if (activeHls && Date.now() - lastSeekKickAt > 2200) {
+            lastSeekKickAt = Date.now();
+            try { activeHls.startLoad(ct); } catch {}
+          }
+        }
+
         const ready =
           ahead >= targetSec ||
           streamEnded ||
           video.ended ||
-          (ahead >= 1.5 && waitedMs > 3000) ||
-          (ahead >= 0.8 && waitedMs > 6000);
+          (ahead >= 1.0 && waitedMs > 2200) ||
+          (ahead >= 0.45 && waitedMs > 3800) ||
+          (waitedMs > 5500 && video.readyState >= 2);
 
         if (ready) {
           initialCushionDone = true;
@@ -2515,11 +2562,18 @@ export function renderDirectVideoHtml(
 
       updateControlIcons();
 
-      const revealTrimVideo = () => {
-        if (!trimRevealDone) {
+      const scheduleTrimRevealCheck = (startedAtMs) => {
+        if (trimRevealDone) return;
+        enforceTrimFloor();
+        if (revealTrimVideoIfReady()) return;
+        const elapsed = Date.now() - startedAtMs;
+        const trim = getEffectiveTrimStart();
+        if (elapsed >= 12000 && (trim === 0 || (video.currentTime || 0) >= trim - 0.5)) {
           trimRevealDone = true;
           video.style.opacity = '1';
+          return;
         }
+        setTimeout(() => scheduleTrimRevealCheck(startedAtMs), 120);
       };
 
       video.addEventListener('volumechange', () => {
@@ -2533,7 +2587,7 @@ export function renderDirectVideoHtml(
         ensureAudibleIfNotUserMuted();
         enforceTrimFloor();
         if (!trimRevealDone) {
-          setTimeout(revealTrimVideo, getEffectiveTrimStart() > 0 ? 1800 : 450);
+          scheduleTrimRevealCheck(Date.now());
         }
         syncSubtitleTrackMode();
         updateControlIcons();
@@ -2552,13 +2606,13 @@ export function renderDirectVideoHtml(
 
       video.addEventListener('canplay', () => {
         enforceTrimFloor();
+        ensureAudibleIfNotUserMuted();
         if (getBufferedAhead() >= 0.8 || userPaused || holdingForIntro) {
           notifyParentReadyOnce();
         }
       });
       video.addEventListener('loadeddata', () => {
         enforceTrimFloor();
-        revealTrimVideo();
       });
       video.addEventListener('seeking', enforceTrimFloor);
       video.addEventListener('enterpictureinpicture', updateControlIcons);
@@ -2794,20 +2848,20 @@ export function renderDirectVideoHtml(
           !holdingForIntro &&
           !gatePaused &&
           !video.paused &&
-          !video.muted &&
-          video.volume > 0 &&
+          !video.seeking &&
           !userExplicitMuteAction &&
           (video.videoWidth || 0) > 0 &&
           video.readyState >= 3 &&
-          (video.currentTime || 0) >= Math.max(1.8, getEffectiveTrimStart() + 1.8)
+          (video.currentTime || 0) >= Math.max(3.0, getEffectiveTrimStart() + 3.0)
         ) {
+          ensureAudibleIfNotUserMuted();
           const now = Date.now();
           if (!noAudioDetectedAt) {
             noAudioDetectedAt = now;
             return;
           }
           const elapsed = now - noAudioDetectedAt;
-          if (!triedAudioSwapRecovery && activeHls && elapsed >= 2200) {
+          if (!triedAudioSwapRecovery && activeHls && elapsed >= 3800) {
             triedAudioSwapRecovery = true;
             const tracksList = activeHls.audioTracks || [];
             if (tracksList.length > 1) {
@@ -2834,16 +2888,12 @@ export function renderDirectVideoHtml(
                 activeHls.audioTrack = nextIdx;
                 return;
               }
-            }
-            if (typeof activeHls.swapAudioCodec === 'function') {
-              try {
-                activeHls.swapAudioCodec();
-                activeHls.recoverMediaError();
-                return;
-              } catch {}
+            } else if (tracksList.length === 1 && activeHls.audioTrack !== 0) {
+              activeHls.audioTrack = 0;
+              return;
             }
           }
-          if (!triedAudioLevelSwitch && activeHls && elapsed >= 4200) {
+          if (!triedAudioLevelSwitch && activeHls && elapsed >= 5500) {
             triedAudioLevelSwitch = true;
             const altLvl = pickAlternativeHlsLevel();
             if (altLvl >= 0) {
@@ -2851,7 +2901,9 @@ export function renderDirectVideoHtml(
               return;
             }
           }
-          if (activeHls && !switchedToNativeVideoFallback && elapsed >= 6000) {
+          // Only fall back to native hardware HLS <video src> if MSE cannot decode audio at all (e.g., AC-3/E-AC-3);
+          // never call swapAudioCodec() here because swapping AAC -> MP3 permanently silences valid AAC streams.
+          if (activeHls && !switchedToNativeVideoFallback && elapsed >= 7500) {
             attemptInPlayerNativeVideoSwitch();
           }
         } else {
@@ -2893,7 +2945,7 @@ export function renderDirectVideoHtml(
       video.addEventListener('playing', () => {
         ensureAudibleIfNotUserMuted();
         tapPlay.classList.remove('visible');
-        revealTrimVideo();
+        enforceTrimFloor();
         notifyParentReadyOnce();
         updateControlIcons();
         if (!gatePaused) {
@@ -2919,7 +2971,7 @@ export function renderDirectVideoHtml(
       video.addEventListener('waiting', () => {
         if (userPaused || video.ended || streamEnded) return;
         const ahead = getBufferedAhead();
-        if (ahead < 1.5 && !playPending) {
+        if (ahead < 0.7 && !playPending && !video.seeking) {
           enterBufferGate();
           return;
         }
@@ -2929,7 +2981,7 @@ export function renderDirectVideoHtml(
             if (!video.paused && video.readyState < 3) {
               showSpinner();
             }
-          }, 400);
+          }, 300);
         }
       });
 
@@ -3090,10 +3142,19 @@ export function renderDirectVideoHtml(
           }, 80);
         };
 
+        let seekKickTimer = null;
         video.addEventListener('seeking', () => {
           streamEnded = false;
-          if (!userPaused && getBufferedAhead() < 2) {
-            enterBufferGate();
+          if (seekKickTimer) clearTimeout(seekKickTimer);
+          const targetAtSeek = video.currentTime || 0;
+          if (!userPaused && getBufferedAhead() < 0.4) {
+            showSpinner();
+            seekKickTimer = setTimeout(() => {
+              seekKickTimer = null;
+              if (!userPaused && !video.ended && getBufferedAhead() < 0.5 && activeHls) {
+                try { activeHls.startLoad(video.currentTime || targetAtSeek); } catch {}
+              }
+            }, 1400);
           }
           pumpServerWarm(true);
         });
@@ -3112,60 +3173,60 @@ export function renderDirectVideoHtml(
           enableWorker: true,
           lowLatencyMode: false,
           startPosition: initialStartPosition > 0 ? initialStartPosition : -1,
-          maxBufferLength: 90,
-          maxMaxBufferLength: 180,
-          backBufferLength: 30,
-          maxBufferSize: 120 * 1000 * 1000,
-          maxBufferHole: 0.5,
-          highBufferWatchdogPeriod: 2,
-          nudgeOffset: 0.2,
-          nudgeMaxRetry: 10,
+          maxBufferLength: 36,
+          maxMaxBufferLength: 75,
+          backBufferLength: 20,
+          maxBufferSize: 65 * 1000 * 1000,
+          maxBufferHole: 1.2,
+          highBufferWatchdogPeriod: 1.5,
+          nudgeOffset: 0.25,
+          nudgeMaxRetry: 12,
           startFragPrefetch: true,
           fragLoadPolicy: {
             default: {
-              maxTimeToFirstByteMs: 35000,
-              maxLoadTimeMs: 45000,
+              maxTimeToFirstByteMs: 12000,
+              maxLoadTimeMs: 25000,
               timeoutRetry: {
                 maxNumRetry: 6,
-                retryDelayMs: 500,
-                maxRetryDelayMs: 4000,
+                retryDelayMs: 300,
+                maxRetryDelayMs: 2500,
               },
               errorRetry: {
                 maxNumRetry: 6,
-                retryDelayMs: 500,
-                maxRetryDelayMs: 4000,
+                retryDelayMs: 300,
+                maxRetryDelayMs: 2500,
               },
             },
           },
           playlistLoadPolicy: {
             default: {
-              maxTimeToFirstByteMs: 20000,
-              maxLoadTimeMs: 25000,
+              maxTimeToFirstByteMs: 12000,
+              maxLoadTimeMs: 18000,
               timeoutRetry: {
-                maxNumRetry: 4,
-                retryDelayMs: 400,
-                maxRetryDelayMs: 3000,
+                maxNumRetry: 5,
+                retryDelayMs: 300,
+                maxRetryDelayMs: 2500,
               },
               errorRetry: {
-                maxNumRetry: 4,
-                retryDelayMs: 400,
-                maxRetryDelayMs: 3000,
+                maxNumRetry: 5,
+                retryDelayMs: 300,
+                maxRetryDelayMs: 2500,
               },
             },
           },
           manifestLoadPolicy: {
             default: {
-              maxTimeToFirstByteMs: 20000,
-              maxLoadTimeMs: 25000,
+              maxTimeToFirstByteMs: 12000,
+              maxLoadTimeMs: 18000,
               timeoutRetry: {
-                maxNumRetry: 4,
-                retryDelayMs: 400,
-                maxRetryDelayMs: 3000,
+                maxNumRetry: 5,
+                retryDelayMs: 300,
+                maxRetryDelayMs: 2500,
               },
               errorRetry: {
-                maxNumRetry: 4,
-                retryDelayMs: 400,
-                maxRetryDelayMs: 3000,
+                maxNumRetry: 5,
+                retryDelayMs: 300,
+                maxRetryDelayMs: 2500,
               },
             },
           },
@@ -3176,19 +3237,23 @@ export function renderDirectVideoHtml(
 
         const applyPreferredAudioTrack = () => {
           const list = hls.audioTracks || [];
-          if (!initialAudioSelected && list.length > 0) {
+          if (list.length > 0 && (!initialAudioSelected || hls.audioTrack < 0 || hls.audioTrack >= list.length)) {
             if (list.length > 1) {
               const wantMatch = (t) =>
                 audioPref === 'original' ? !isPortugueseAudioTrack(t) : isPortugueseAudioTrack(t);
               let targetIdx = list.findIndex((t) => wantMatch(t) && !isIncompatibleAudioCodec(t));
               if (targetIdx < 0) targetIdx = list.findIndex(wantMatch);
               if (targetIdx < 0) targetIdx = list.findIndex((t) => !isIncompatibleAudioCodec(t));
+              if (targetIdx < 0) targetIdx = 0;
               if (targetIdx >= 0 && hls.audioTrack !== targetIdx) {
                 hls.audioTrack = targetIdx;
               }
+            } else if (hls.audioTrack !== 0) {
+              hls.audioTrack = 0;
             }
             initialAudioSelected = true;
           }
+          ensureAudibleIfNotUserMuted();
           syncSubtitleTrackMode();
         };
 
