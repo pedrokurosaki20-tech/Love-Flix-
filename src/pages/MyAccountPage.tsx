@@ -566,15 +566,23 @@ export const MyAccountPage: React.FC = () => {
               value={profile.playbackQuality || 'auto'}
               onChange={(e) =>
                 updateProfile({
-                  playbackQuality: e.target.value as 'auto' | '1080p' | '720p' | 'saver',
+                  playbackQuality: e.target.value as
+                    | 'auto'
+                    | '1080p'
+                    | '720p'
+                    | '480p'
+                    | '360p'
+                    | 'saver',
                 })
               }
               className="px-3.5 py-2 rounded-xl bg-[#1a1a1a] border border-white/10 text-xs font-semibold text-white focus:outline-none focus:border-white/30 cursor-pointer"
             >
-              <option value="auto">Automática (Qualidade recomendada)</option>
-              <option value="1080p">Alta Definição (1080p FHD)</option>
-              <option value="720p">Padrão (720p HD)</option>
-              <option value="saver">Economia de dados móveis</option>
+              <option value="auto">Automática (Recomendada até 1080p)</option>
+              <option value="1080p">1080p Full HD (Aprimoramento máximo)</option>
+              <option value="720p">720p HD</option>
+              <option value="480p">480p (Padrão)</option>
+              <option value="360p">360p (Compacto)</option>
+              <option value="saver">Qualidade Baixa (Economia de dados)</option>
             </select>
           </div>
 

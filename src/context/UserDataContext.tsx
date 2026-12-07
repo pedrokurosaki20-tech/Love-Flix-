@@ -54,7 +54,7 @@ export interface UserProfileConfig {
   accentPreset: 'classic' | 'vivid' | 'ruby';
   audioLanguage?: 'pt' | 'original';
   subtitlePreference?: 'auto' | 'always' | 'off';
-  playbackQuality?: 'auto' | '1080p' | '720p' | 'saver';
+  playbackQuality?: 'auto' | '1080p' | '720p' | '480p' | '360p' | 'saver';
   notificationsEnabled?: boolean;
   themeAppearance?: 'dark' | 'contrast';
   recommendationStyle?: 'history' | 'trending' | 'new';

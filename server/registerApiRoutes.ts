@@ -645,7 +645,7 @@ export function registerApiRoutes(app: Express): void {
       if (
         !targetUrl ||
         !/^https?:\/\//i.test(targetUrl) ||
-        (kind !== 'manifest' && kind !== 'segment' && kind !== 'subtitle') ||
+        (kind !== 'manifest' && kind !== 'segment' && kind !== 'subtitle' && kind !== 'media') ||
         !verifyHlsProxySignature(targetUrl, origin, kind, sig)
       ) {
         res.status(403).end('Forbidden');
@@ -696,23 +696,25 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      triggerServerReadAhead(targetUrl, origin);
+      if (kind !== 'media') {
+        triggerServerReadAhead(targetUrl, origin);
 
-      if (!req.headers.range) {
-        const seg = await getOrFetchCachedSegment(targetUrl, origin);
-        if (!seg) {
-          res.status(502).end();
+        if (!req.headers.range) {
+          const seg = await getOrFetchCachedSegment(targetUrl, origin);
+          if (!seg) {
+            res.status(502).end();
+            return;
+          }
+          res.status(200);
+          res.setHeader('Content-Type', seg.contentType);
+          res.setHeader(
+            'Cache-Control',
+            'public, max-age=3600, s-maxage=86400, stale-while-revalidate=3600'
+          );
+          res.setHeader('Content-Length', String(seg.buffer.byteLength));
+          res.end(seg.buffer);
           return;
         }
-        res.status(200);
-        res.setHeader('Content-Type', seg.contentType);
-        res.setHeader(
-          'Cache-Control',
-          'public, max-age=3600, s-maxage=86400, stale-while-revalidate=3600'
-        );
-        res.setHeader('Content-Length', String(seg.buffer.byteLength));
-        res.end(seg.buffer);
-        return;
       }
 
       const upstreamHeaders: Record<string, string> = {
@@ -720,7 +722,7 @@ export function registerApiRoutes(app: Express): void {
         Referer: `${origin}/`,
         'User-Agent': BROWSER_USER_AGENT,
         Accept: '*/*',
-        Range: String(req.headers.range),
+        ...(req.headers.range ? { Range: String(req.headers.range) } : {}),
       };
 
       const upstream = await fetchUpstreamWithRetry(targetUrl, upstreamHeaders, 15000, 2);
@@ -730,10 +732,16 @@ export function registerApiRoutes(app: Express): void {
       }
 
       res.status(upstream.status);
+      const upstreamCt = upstream.headers.get('content-type') || '';
       res.setHeader(
         'Content-Type',
-        inferSegmentContentType(targetUrl, upstream.headers.get('content-type') || '')
+        kind === 'media'
+          ? upstreamCt || (/\.mp4(\?|$)/i.test(targetUrl) ? 'video/mp4' : 'application/octet-stream')
+          : inferSegmentContentType(targetUrl, upstreamCt)
       );
+      if (kind === 'media') {
+        res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+      }
       res.setHeader(
         'Cache-Control',
         'public, max-age=3600, s-maxage=86400, stale-while-revalidate=3600'

@@ -649,10 +649,17 @@ export async function resolveSuperCdnChannel(params: {
     }
     if (!warmOnly && cached.available && cached.kind === 'html') {
       if (cached.directMediaUrl) {
+        let safeDirectUrl = cached.directMediaUrl;
+        try {
+          const directOrigin = new URL(cached.directMediaUrl).origin;
+          safeDirectUrl = /\.m3u8(\?|$)/i.test(cached.directMediaUrl)
+            ? buildHlsProxyPath(cached.directMediaUrl, directOrigin, 'manifest', audioPref)
+            : buildHlsProxyPath(cached.directMediaUrl, directOrigin, 'media');
+        } catch {}
         return {
           ...cached,
           html: renderDirectVideoHtml(
-            cached.directMediaUrl,
+            safeDirectUrl,
             cached.subtitleTracks || [],
             null,
             meta
@@ -796,15 +803,29 @@ export async function resolveSuperCdnChannel(params: {
     const resolvedCaptionUrl = slot1.captionUrl;
 
     if (/\.(m3u8|mp4)(\?|$)/i.test(resolvedStreamUrl)) {
+      let streamOrigin = SUPERCDN_BASE_URL;
+      try {
+        streamOrigin = new URL(resolvedStreamUrl).origin;
+      } catch {}
+      const proxiedDirectUrl = /\.m3u8(\?|$)/i.test(resolvedStreamUrl)
+        ? buildHlsProxyPath(resolvedStreamUrl, streamOrigin, 'manifest', audioPref)
+        : buildHlsProxyPath(resolvedStreamUrl, streamOrigin, 'media');
+      let proxiedCaptionUrl = resolvedCaptionUrl;
+      if (resolvedCaptionUrl && /^https?:\/\//i.test(resolvedCaptionUrl)) {
+        try {
+          const capOrigin = new URL(resolvedCaptionUrl).origin;
+          proxiedCaptionUrl = buildHlsProxyPath(resolvedCaptionUrl, capOrigin, 'subtitle');
+        } catch {}
+      }
       const captionTracks: SubtitleTrackItem[] =
-        resolvedCaptionUrl && resolvedCaptionUrl.startsWith('http')
-          ? [{ label: 'Português', lang: 'pt', src: resolvedCaptionUrl }]
+        proxiedCaptionUrl
+          ? [{ label: 'Português', lang: 'pt', src: proxiedCaptionUrl }]
           : [];
       const entry: SuperCdnResolvedEntry = {
         kind: 'html',
         available: true,
         resolvedChannel: 1,
-        html: renderDirectVideoHtml(resolvedStreamUrl, captionTracks, null, meta),
+        html: renderDirectVideoHtml(proxiedDirectUrl, captionTracks, null, meta),
         directMediaUrl: resolvedStreamUrl,
         subtitleTracks: captionTracks,
         expiresAt: Date.now() + SUPERCDN_CACHE_TTL_MS,

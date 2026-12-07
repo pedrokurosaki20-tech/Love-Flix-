@@ -211,8 +211,12 @@ export const MyFlixPage: React.FC = () => {
         return '1080p Full HD';
       case '720p':
         return '720p HD';
+      case '480p':
+        return '480p';
+      case '360p':
+        return '360p';
       case 'saver':
-        return 'Economia de dados';
+        return 'Qualidade Baixa';
       default:
         return 'Automática (Recomendada)';
     }
@@ -1328,28 +1332,44 @@ export const MyFlixPage: React.FC = () => {
                     options: [
                       {
                         value: 'auto',
-                        label: 'Automática (qualidade recomendada)',
-                        description: 'Ajuste dinâmico inteligente conforme a velocidade da conexão',
+                        label: 'Automática (Recomendada até 1080p)',
+                        description: 'Ajuste dinâmico inteligente com aprimoramento automático',
                       },
                       {
                         value: '1080p',
-                        label: 'Alta Definição (1080p FHD)',
-                        description: 'Máxima resolução e nitidez visual',
+                        label: '1080p Full HD',
+                        description: 'Máxima definição e nitidez aprimorada até 1080p',
                       },
                       {
                         value: '720p',
-                        label: 'Padrão (720p HD)',
-                        description: 'Boa qualidade com carregamento acelerado',
+                        label: '720p HD',
+                        description: 'Alta definição equilibrada para carregamento rápido',
+                      },
+                      {
+                        value: '480p',
+                        label: '480p',
+                        description: 'Qualidade padrão com menor consumo de banda',
+                      },
+                      {
+                        value: '360p',
+                        label: '360p',
+                        description: 'Qualidade reduzida para conexões mais lentas',
                       },
                       {
                         value: 'saver',
-                        label: 'Economia de dados móveis',
-                        description: 'Menor consumo de franquia em conexões limitadas',
+                        label: 'Qualidade Baixa',
+                        description: 'Menor consumo de dados móveis em conexões limitadas',
                       },
                     ],
                     onSelect: (val) =>
                       updateProfile({
-                        playbackQuality: val as 'auto' | '1080p' | '720p' | 'saver',
+                        playbackQuality: val as
+                          | 'auto'
+                          | '1080p'
+                          | '720p'
+                          | '480p'
+                          | '360p'
+                          | 'saver',
                       }),
                   })
                 }

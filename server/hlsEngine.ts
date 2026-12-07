@@ -136,7 +136,7 @@ export type AudioLanguagePreference = 'pt' | 'original';
 export function buildHlsProxyPath(
   targetUrl: string,
   origin: string,
-  kind: 'manifest' | 'segment' | 'subtitle',
+  kind: 'manifest' | 'segment' | 'subtitle' | 'media',
   audioPref: AudioLanguagePreference = 'pt'
 ): string {
   const sig = signHlsProxyTarget(targetUrl, origin, kind);

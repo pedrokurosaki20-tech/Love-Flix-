@@ -167,6 +167,11 @@ export function renderDirectVideoHtml(
     video.mode-fill {
       object-fit: cover;
     }
+    video.hide-native-cues::cue {
+      color: transparent !important;
+      background: transparent !important;
+      text-shadow: none !important;
+    }
     video::-webkit-media-controls,
     video::-webkit-media-controls-enclosure {
       display: none !important;
@@ -177,6 +182,58 @@ export function renderDirectVideoHtml(
       font-family: 'Nunito Sans', system-ui, -apple-system, sans-serif;
       font-weight: 700;
       text-shadow: 0 2px 6px rgba(0, 0, 0, 0.95);
+    }
+    .render-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      object-position: center;
+      background: #000000;
+      pointer-events: none;
+      transform-origin: center center;
+      transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+      z-index: 2;
+      display: none;
+    }
+    .render-canvas.active {
+      display: block;
+    }
+    .render-canvas.mode-fill {
+      object-fit: cover;
+    }
+    .subtitle-layer {
+      position: absolute;
+      left: 5%;
+      right: 5%;
+      bottom: max(22px, calc(env(safe-area-inset-bottom) + 18px));
+      z-index: 6;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+      pointer-events: none;
+      text-align: center;
+      transition: bottom 0.2s ease;
+    }
+    .stage.controls-shown .subtitle-layer {
+      bottom: max(76px, calc(env(safe-area-inset-bottom) + 70px));
+    }
+    .subtitle-cue-pill {
+      display: inline-block;
+      max-width: min(92%, 780px);
+      padding: 4px 10px;
+      border-radius: 5px;
+      background: rgba(0, 0, 0, 0.76);
+      color: #ffffff;
+      font-family: 'Nunito Sans', system-ui, -apple-system, sans-serif;
+      font-size: clamp(13px, 2.3vw, 20px);
+      font-weight: 700;
+      line-height: 1.32;
+      text-shadow: 0 2px 6px rgba(0, 0, 0, 0.96);
+      white-space: pre-line;
     }
 
     .spinner-wrap {
@@ -929,6 +986,8 @@ export function renderDirectVideoHtml(
 <body>
   <div id="stage" class="stage">
     <video id="v" autoplay playsinline webkit-playsinline preload="auto"></video>
+    <canvas id="renderCanvas" class="render-canvas" aria-hidden="true"></canvas>
+    <div id="subtitleLayer" class="subtitle-layer" aria-live="polite"></div>
 
     <div id="spinner" class="spinner-wrap">
       <div class="ring"></div>
@@ -1021,6 +1080,8 @@ export function renderDirectVideoHtml(
 
       const stage = document.getElementById('stage');
       const video = document.getElementById('v');
+      const renderCanvas = document.getElementById('renderCanvas');
+      const subtitleLayer = document.getElementById('subtitleLayer');
       const spinner = document.getElementById('spinner');
       const tapPlay = document.getElementById('tapPlay');
       const controlsOverlay = document.getElementById('controlsOverlay');
@@ -1144,10 +1205,12 @@ export function renderDirectVideoHtml(
           const fillOn = isFillActive();
 
           video.classList.toggle('mode-fill', fillOn);
+          renderCanvas.classList.toggle('mode-fill', fillOn);
           fillToggleBtn.classList.toggle('active', fillOn);
 
           if (!fillOn || !vw || !vh || !natW || !natH) {
             video.style.transform = '';
+            renderCanvas.style.transform = '';
             return;
           }
 
@@ -1156,9 +1219,12 @@ export function renderDirectVideoHtml(
           const activeH = displayedH * Math.max(0.68, 1 - detectedBarFraction);
           if (detectedBarFraction > 0.04 && activeH < vh - 2) {
             const extraScale = Math.min(1.26, vh / activeH);
-            video.style.transform = extraScale > 1.02 ? 'scale(' + extraScale.toFixed(3) + ')' : '';
+            const tf = extraScale > 1.02 ? 'scale(' + extraScale.toFixed(3) + ')' : '';
+            video.style.transform = tf;
+            renderCanvas.style.transform = tf;
           } else {
             video.style.transform = '';
+            renderCanvas.style.transform = '';
           }
         } catch {}
       };
@@ -1311,19 +1377,70 @@ export function renderDirectVideoHtml(
         return (tr && tr.label) || ('Legenda ' + (idx + 1));
       };
 
+      const renderActiveSubtitleCues = () => {
+        if (!subtitleLayer) return;
+        const canvasActive = renderCanvas && renderCanvas.classList.contains('active');
+        video.classList.toggle('hide-native-cues', Boolean(canvasActive));
+        if (!canvasActive) {
+          if (subtitleLayer.childNodes.length > 0) subtitleLayer.innerHTML = '';
+          return;
+        }
+        subtitleLayer.innerHTML = '';
+        const textTracks = video.textTracks;
+        if (!textTracks) return;
+        for (let i = 0; i < textTracks.length; i++) {
+          const tr = textTracks[i];
+          if (tr.mode !== 'showing' || !tr.activeCues) continue;
+          for (let j = 0; j < tr.activeCues.length; j++) {
+            const cue = tr.activeCues[j];
+            const rawText = String((cue && cue.text) || '').replace(/<[^>]+>/g, '').trim();
+            if (!rawText) continue;
+            const pill = document.createElement('span');
+            pill.className = 'subtitle-cue-pill';
+            pill.textContent = rawText;
+            subtitleLayer.appendChild(pill);
+          }
+        }
+      };
+
+      const bindSubtitleTrackCueListeners = () => {
+        const textTracks = video.textTracks;
+        if (!textTracks) return;
+        for (let i = 0; i < textTracks.length; i++) {
+          const tr = textTracks[i];
+          if (!tr._lfBoundCue) {
+            tr._lfBoundCue = true;
+            try { tr.addEventListener('cuechange', renderActiveSubtitleCues); } catch {}
+          }
+        }
+      };
+
+      if (video.textTracks && typeof video.textTracks.addEventListener === 'function') {
+        try {
+          video.textTracks.addEventListener('addtrack', () => {
+            bindSubtitleTrackCueListeners();
+            syncSubtitleTrackMode();
+          });
+          video.textTracks.addEventListener('change', renderActiveSubtitleCues);
+        } catch {}
+      }
+
       const syncSubtitleTrackMode = () => {
         const textTracks = video.textTracks;
         if (!textTracks || textTracks.length === 0) return;
+        bindSubtitleTrackCueListeners();
         if (selectedManualSubIdx !== null) {
           for (let i = 0; i < textTracks.length; i++) {
             textTracks[i].mode = i === selectedManualSubIdx ? 'showing' : 'disabled';
           }
+          renderActiveSubtitleCues();
           return;
         }
         if (subPref === 'off') {
           for (let i = 0; i < textTracks.length; i++) {
             textTracks[i].mode = 'disabled';
           }
+          renderActiveSubtitleCues();
           return;
         }
         let activeAudioIsPt = audioPref === 'pt';
@@ -1350,6 +1467,7 @@ export function renderDirectVideoHtml(
         for (let i = 0; i < textTracks.length; i++) {
           textTracks[i].mode = shouldShow && i === targetSubIdx ? 'showing' : 'disabled';
         }
+        renderActiveSubtitleCues();
       };
 
       const postToParent = (payload) => {
@@ -1369,17 +1487,27 @@ export function renderDirectVideoHtml(
         }, ms || 450);
       };
 
+      const normalizeQualityPref = (raw) => {
+        const v = String(raw || '').trim().toLowerCase();
+        if (v === '1080p' || v === '720p' || v === '480p' || v === '360p' || v === 'saver') return v;
+        return 'auto';
+      };
+
       let initialStartPosition = -1;
       let trimStartSec = 0;
       let streamKindHint = '';
       let trimRevealDone = false;
       let applyingInternalTrimSeek = false;
+      const syncMediaSurfaceOpacity = (val) => {
+        video.style.opacity = val;
+        if (renderCanvas) renderCanvas.style.opacity = val;
+      };
       try {
         const initParams = new URLSearchParams(window.location.search);
         audioPref = initParams.get('audioPref') === 'original' ? 'original' : 'pt';
         const rawSubPref = initParams.get('subPref');
         subPref = rawSubPref === 'always' || rawSubPref === 'off' ? rawSubPref : 'auto';
-        qualityPref = initParams.get('qualityPref') || 'auto';
+        qualityPref = normalizeQualityPref(initParams.get('qualityPref'));
         streamKindHint = (initParams.get('kind') || '').toLowerCase();
         const qTitle = initParams.get('title');
         const qSub = initParams.get('subtitle');
@@ -1397,7 +1525,7 @@ export function renderDirectVideoHtml(
         const rawTrim = Number(initParams.get('trimStart'));
         if (Number.isFinite(rawTrim) && rawTrim > 0) {
           trimStartSec = Math.min(30, rawTrim);
-          video.style.opacity = '0';
+          syncMediaSurfaceOpacity('0');
         }
         if (initParams.get('waitIntro') === '1') {
           holdingForIntro = true;
@@ -1458,7 +1586,7 @@ export function renderDirectVideoHtml(
         if (trimRevealDone) return true;
         if (isTrimPositionReached()) {
           trimRevealDone = true;
-          video.style.opacity = '1';
+          syncMediaSurfaceOpacity('1');
           return true;
         }
         return false;
@@ -1656,8 +1784,15 @@ export function renderDirectVideoHtml(
         if (d.type === 'LOVEFLIX_FULLSCREEN_STATE') {
           isParentFullscreen = Boolean(d.fullscreen);
           applySmartVideoScale();
+          if (typeof configureQualityEngine === 'function') configureQualityEngine();
           updateControlIcons();
           if (settingsOpen && settingsView === 'screen') renderSettingsBody();
+          return;
+        }
+        if (d.type === 'LOVEFLIX_SET_QUALITY') {
+          if (typeof applyQualitySelection === 'function') {
+            applyQualitySelection(d.qualityPref, false);
+          }
           return;
         }
         if (d.type === 'LOVEFLIX_SET_META') {
@@ -1735,6 +1870,7 @@ export function renderDirectVideoHtml(
       const setControlsVisible = (show, autoHide) => {
         controlsVisible = show;
         controlsOverlay.classList.toggle('visible', show);
+        stage.classList.toggle('controls-shown', show);
         if (!show && settingsOpen) {
           closeSettingsPanel();
         }
@@ -1747,6 +1883,7 @@ export function renderDirectVideoHtml(
             if (!video.paused && !isSeekingScrubber && !settingsOpen) {
               controlsVisible = false;
               controlsOverlay.classList.remove('visible');
+              stage.classList.remove('controls-shown');
             }
           }, 3200);
         }
@@ -1754,20 +1891,482 @@ export function renderDirectVideoHtml(
 
       const bumpControls = () => setControlsVisible(true, true);
 
-      const getCurrentQualityText = () => {
-        if (qualityPref === 'saver') return 'Baixa';
-        if (activeHls && Array.isArray(activeHls.levels) && activeHls.levels.length > 0) {
-          if (activeHls.currentLevel >= 0 && activeHls.levels[activeHls.currentLevel]) {
-            const h = Number(activeHls.levels[activeHls.currentLevel].height) || 0;
-            if (h > 0) return h + 'p';
-          }
-          const autoLvl = activeHls.loadLevel >= 0 ? activeHls.levels[activeHls.loadLevel] : null;
-          if (autoLvl && autoLvl.height && qualityPref === 'auto') {
-            return 'Automática (' + autoLvl.height + 'p)';
-          }
-          return qualityPref === 'auto' ? 'Automática' : qualityPref;
+      // =========================================================================
+      // REAL-TIME QUALITY ENGINE (1080p Max GPU Super-Resolution + Tier Scaling)
+      // =========================================================================
+      const QUALITY_TIERS = [
+        { id: 'auto', label: 'Automática', recommended: true, maxW: 1920, maxH: 1080 },
+        { id: '1080p', label: '1080p', hdBadge: true, maxW: 1920, maxH: 1080 },
+        { id: '720p', label: '720p', hdBadge: true, maxW: 1280, maxH: 720 },
+        { id: '480p', label: '480p', maxW: 854, maxH: 480 },
+        { id: '360p', label: '360p', maxW: 640, maxH: 360 },
+        { id: 'saver', label: 'Qualidade Baixa', leafBadge: true, maxW: 426, maxH: 240 },
+      ];
+
+      const getTierBox = (pref) => {
+        const found = QUALITY_TIERS.find((t) => t.id === pref);
+        return found || QUALITY_TIERS[0];
+      };
+
+      const computeTargetDimensions = (natW, natH, pref) => {
+        if (!natW || !natH) return { outW: 0, outH: 0 };
+        const box = getTierBox(pref);
+        let capW = box.maxW;
+        let capH = box.maxH;
+        if (pref === 'auto') {
+          const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+          const viewH = Math.round((window.innerHeight || 720) * dpr);
+          const autoTargetH = Math.min(1080, Math.max(natH, Math.min(1080, Math.max(720, viewH))));
+          capH = autoTargetH;
+          capW = Math.min(1920, Math.round((autoTargetH * 16) / 9));
         }
-        if (video.videoHeight > 0) return video.videoHeight + 'p';
+        const scale = Math.min(capW / natW, capH / natH);
+        const outW = Math.max(2, Math.round((natW * scale) / 2) * 2);
+        const outH = Math.max(2, Math.round((natH * scale) / 2) * 2);
+        return { outW: Math.min(1920, outW), outH: Math.min(1080, outH) };
+      };
+
+      let gl = null;
+      let glProg = null;
+      let glTex = null;
+      let glLoc = null;
+      let glInitTried = false;
+      let glBlockedByCors = false;
+      let glLoopActive = false;
+      let glScheduleHandle = 0;
+      let glScheduleIsRvfc = false;
+      let lastEffectiveOutH = 0;
+      let lastPipelineParams = {
+        active: false,
+        outW: 0,
+        outH: 0,
+        sharpen: 0,
+        deblock: 0,
+        antiRing: 0.7,
+        downscale: 0,
+      };
+
+      const VS_SRC = [
+        '#version 300 es',
+        'in vec2 aPos;',
+        'out vec2 vUv;',
+        'void main() {',
+        '  vUv = aPos * 0.5 + 0.5;',
+        '  gl_Position = vec4(aPos, 0.0, 1.0);',
+        '}',
+      ].join('\\n');
+
+      const FS_SRC = [
+        '#version 300 es',
+        'precision highp float;',
+        'uniform sampler2D uTex;',
+        'uniform vec2 uSrcSize;',
+        'uniform vec2 uDstSize;',
+        'uniform float uSharpen;',
+        'uniform float uDeblock;',
+        'uniform float uAntiRing;',
+        'uniform float uDownscale;',
+        'in vec2 vUv;',
+        'out vec4 fragColor;',
+        'float getLuma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }',
+        'vec3 sampleCatmullRom(vec2 uv, vec2 texSize, vec2 invSize) {',
+        '  vec2 pos = uv * texSize;',
+        '  vec2 tc = floor(pos - 0.5) + 0.5;',
+        '  vec2 f = pos - tc;',
+        '  vec2 f2 = f * f;',
+        '  vec2 f3 = f2 * f;',
+        '  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));',
+        '  vec2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);',
+        '  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));',
+        '  vec2 w3 = f2 * (-0.5 + 0.5 * f);',
+        '  vec2 w12 = w1 + w2;',
+        '  vec2 offset12 = w2 / max(w12, vec2(1e-5));',
+        '  vec2 uv0 = (tc - 1.0) * invSize;',
+        '  vec2 uv12 = (tc + offset12) * invSize;',
+        '  vec2 uv3 = (tc + 2.0) * invSize;',
+        '  vec3 r0 = texture(uTex, vec2(uv0.x, uv0.y)).rgb * (w0.x * w0.y)',
+        '          + texture(uTex, vec2(uv12.x, uv0.y)).rgb * (w12.x * w0.y)',
+        '          + texture(uTex, vec2(uv3.x, uv0.y)).rgb * (w3.x * w0.y);',
+        '  vec3 r1 = texture(uTex, vec2(uv0.x, uv12.y)).rgb * (w0.x * w12.y)',
+        '          + texture(uTex, vec2(uv12.x, uv12.y)).rgb * (w12.x * w12.y)',
+        '          + texture(uTex, vec2(uv3.x, uv12.y)).rgb * (w3.x * w12.y);',
+        '  vec3 r2 = texture(uTex, vec2(uv0.x, uv3.y)).rgb * (w0.x * w3.y)',
+        '          + texture(uTex, vec2(uv12.x, uv3.y)).rgb * (w12.x * w3.y)',
+        '          + texture(uTex, vec2(uv3.x, uv3.y)).rgb * (w3.x * w3.y);',
+        '  vec3 bicubic = r0 + r1 + r2;',
+        '  if (uAntiRing > 0.01) {',
+        '    vec3 n00 = texture(uTex, tc * invSize).rgb;',
+        '    vec3 n10 = texture(uTex, (tc + vec2(1.0, 0.0)) * invSize).rgb;',
+        '    vec3 n01 = texture(uTex, (tc + vec2(0.0, 1.0)) * invSize).rgb;',
+        '    vec3 n11 = texture(uTex, (tc + vec2(1.0, 1.0)) * invSize).rgb;',
+        '    vec3 mn = min(min(n00, n10), min(n01, n11));',
+        '    vec3 mx = max(max(n00, n10), max(n01, n11));',
+        '    bicubic = mix(bicubic, clamp(bicubic, mn, mx), uAntiRing);',
+        '  }',
+        '  return clamp(bicubic, 0.0, 1.0);',
+        '}',
+        'void main() {',
+        '  vec2 invSrc = 1.0 / max(uSrcSize, vec2(1.0));',
+        '  if (uDownscale >= 0.5) {',
+        '    vec2 span = clamp((uSrcSize / max(uDstSize, vec2(1.0))) * 0.42, 0.5, 2.5) * invSrc;',
+        '    vec3 c = texture(uTex, vUv).rgb * 0.25;',
+        '    c += texture(uTex, vUv + vec2(-span.x, 0.0)).rgb * 0.125;',
+        '    c += texture(uTex, vUv + vec2(span.x, 0.0)).rgb * 0.125;',
+        '    c += texture(uTex, vUv + vec2(0.0, -span.y)).rgb * 0.125;',
+        '    c += texture(uTex, vUv + vec2(0.0, span.y)).rgb * 0.125;',
+        '    c += texture(uTex, vUv + vec2(-span.x, -span.y)).rgb * 0.0625;',
+        '    c += texture(uTex, vUv + vec2(span.x, -span.y)).rgb * 0.0625;',
+        '    c += texture(uTex, vUv + vec2(-span.x, span.y)).rgb * 0.0625;',
+        '    c += texture(uTex, vUv + vec2(span.x, span.y)).rgb * 0.0625;',
+        '    fragColor = vec4(clamp(c, 0.0, 1.0), 1.0);',
+        '    return;',
+        '  }',
+        '  vec3 color = sampleCatmullRom(vUv, uSrcSize, invSrc);',
+        '  vec2 sStep = max(1.0 / max(uDstSize, vec2(1.0)), invSrc * 0.65);',
+        '  vec3 cN = texture(uTex, vUv + vec2(0.0, -sStep.y)).rgb;',
+        '  vec3 cS = texture(uTex, vUv + vec2(0.0, sStep.y)).rgb;',
+        '  vec3 cW = texture(uTex, vUv + vec2(-sStep.x, 0.0)).rgb;',
+        '  vec3 cE = texture(uTex, vUv + vec2(sStep.x, 0.0)).rgb;',
+        '  if (uDeblock > 0.01) {',
+        '    vec3 avg4 = (cN + cS + cW + cE) * 0.25;',
+        '    float diff = length(color - avg4);',
+        '    float smoothW = uDeblock * (1.0 - smoothstep(0.014, 0.072, diff));',
+        '    color = mix(color, avg4, smoothW);',
+        '  }',
+        '  if (uSharpen > 0.01) {',
+        '    float lC = getLuma(color);',
+        '    float lN = getLuma(cN);',
+        '    float lS = getLuma(cS);',
+        '    float lW = getLuma(cW);',
+        '    float lE = getLuma(cE);',
+        '    float minL = min(lC, min(min(lN, lS), min(lW, lE)));',
+        '    float maxL = max(lC, max(max(lN, lS), max(lW, lE)));',
+        '    float amp = clamp(min(minL, 1.0 - maxL) / max(maxL, 1e-4), 0.0, 1.0);',
+        '    float w = sqrt(amp) * (-0.175 * uSharpen);',
+        '    float sharpL = (lC + w * (lN + lS + lW + lE)) / max(1.0 + 4.0 * w, 0.24);',
+        '    sharpL = clamp(sharpL, minL * 0.94, min(1.0, maxL * 1.04));',
+        '    color = clamp(color + vec3(sharpL - lC), 0.0, 1.0);',
+        '  }',
+        '  fragColor = vec4(color, 1.0);',
+        '}',
+      ].join('\\n');
+
+      const compileShader = (glCtx, type, source) => {
+        const sh = glCtx.createShader(type);
+        if (!sh) return null;
+        glCtx.shaderSource(sh, source);
+        glCtx.compileShader(sh);
+        if (!glCtx.getShaderParameter(sh, glCtx.COMPILE_STATUS)) {
+          glCtx.deleteShader(sh);
+          return null;
+        }
+        return sh;
+      };
+
+      const ensureWebGlPipeline = () => {
+        if (glBlockedByCors || !renderCanvas) return false;
+        if (gl && glProg && glTex) return true;
+        if (glInitTried && !gl) return false;
+        glInitTried = true;
+        try {
+          const ctx = renderCanvas.getContext('webgl2', {
+            alpha: false,
+            antialias: false,
+            depth: false,
+            stencil: false,
+            powerPreference: 'high-performance',
+            preserveDrawingBuffer: false,
+          });
+          if (!ctx) return false;
+          const vs = compileShader(ctx, ctx.VERTEX_SHADER, VS_SRC);
+          const fs = compileShader(ctx, ctx.FRAGMENT_SHADER, FS_SRC);
+          if (!vs || !fs) return false;
+          const prog = ctx.createProgram();
+          ctx.attachShader(prog, vs);
+          ctx.attachShader(prog, fs);
+          ctx.linkProgram(prog);
+          ctx.deleteShader(vs);
+          ctx.deleteShader(fs);
+          if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) {
+            ctx.deleteProgram(prog);
+            return false;
+          }
+          const buf = ctx.createBuffer();
+          ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
+          ctx.bufferData(
+            ctx.ARRAY_BUFFER,
+            new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+            ctx.STATIC_DRAW
+          );
+          const posLoc = ctx.getAttribLocation(prog, 'aPos');
+          ctx.enableVertexAttribArray(posLoc);
+          ctx.vertexAttribPointer(posLoc, 2, ctx.FLOAT, false, 0, 0);
+
+          const tex = ctx.createTexture();
+          ctx.bindTexture(ctx.TEXTURE_2D, tex);
+          ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE);
+          ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE);
+          ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.LINEAR);
+          ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.LINEAR);
+
+          gl = ctx;
+          glProg = prog;
+          glTex = tex;
+          glLoc = {
+            uTex: ctx.getUniformLocation(prog, 'uTex'),
+            uSrcSize: ctx.getUniformLocation(prog, 'uSrcSize'),
+            uDstSize: ctx.getUniformLocation(prog, 'uDstSize'),
+            uSharpen: ctx.getUniformLocation(prog, 'uSharpen'),
+            uDeblock: ctx.getUniformLocation(prog, 'uDeblock'),
+            uAntiRing: ctx.getUniformLocation(prog, 'uAntiRing'),
+            uDownscale: ctx.getUniformLocation(prog, 'uDownscale'),
+          };
+          renderCanvas.addEventListener('webglcontextlost', (e) => {
+            e.preventDefault();
+            gl = null;
+            glProg = null;
+            glTex = null;
+            glInitTried = false;
+          });
+          return true;
+        } catch {
+          gl = null;
+          return false;
+        }
+      };
+
+      const computePipelineParams = () => {
+        const natW = video.videoWidth || 0;
+        const natH = video.videoHeight || 0;
+        if (!natW || !natH || glBlockedByCors || document.pictureInPictureElement === video) {
+          return { active: false, outW: natW, outH: natH, sharpen: 0, deblock: 0, antiRing: 0.7, downscale: 0 };
+        }
+        const { outW, outH } = computeTargetDimensions(natW, natH, qualityPref);
+        if (qualityPref === 'auto' && natH >= 1080) {
+          return { active: false, outW: natW, outH: natH, sharpen: 0, deblock: 0, antiRing: 0.7, downscale: 0 };
+        }
+        const ratio = outH / natH;
+        let sharpen = 0;
+        let deblock = 0;
+        let antiRing = 0.7;
+        let downscale = 0;
+        if (ratio < 0.88) {
+          downscale = 1;
+        } else if (outH >= 1080) {
+          if (natH <= 480) {
+            sharpen = 0.74;
+            deblock = 0.28;
+            antiRing = 0.75;
+          } else if (natH < 1000) {
+            sharpen = 0.56;
+            deblock = 0.14;
+            antiRing = 0.68;
+          } else {
+            sharpen = 0.28;
+            deblock = 0.08;
+            antiRing = 0.8;
+          }
+        } else if (outH >= 720) {
+          if (natH < 700) {
+            sharpen = 0.44;
+            deblock = 0.18;
+            antiRing = 0.7;
+          } else {
+            sharpen = 0.16;
+            deblock = 0.04;
+            antiRing = 0.78;
+          }
+        } else if (natH < outH) {
+          sharpen = 0.24;
+          deblock = 0.1;
+        }
+        return { active: true, outW, outH, sharpen, deblock, antiRing, downscale };
+      };
+
+      const drawProcessedVideoFrame = () => {
+        if (!lastPipelineParams.active || glBlockedByCors) return false;
+        if ((video.videoWidth || 0) <= 0 || (video.videoHeight || 0) <= 0 || video.readyState < 2) return false;
+        if (!ensureWebGlPipeline()) return false;
+        const natW = video.videoWidth;
+        const natH = video.videoHeight;
+        const outW = lastPipelineParams.outW;
+        const outH = lastPipelineParams.outH;
+        if (renderCanvas.width !== outW || renderCanvas.height !== outH) {
+          renderCanvas.width = outW;
+          renderCanvas.height = outH;
+        }
+        try {
+          gl.viewport(0, 0, outW, outH);
+          gl.useProgram(glProg);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, glTex);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+          gl.uniform1i(glLoc.uTex, 0);
+          gl.uniform2f(glLoc.uSrcSize, natW, natH);
+          gl.uniform2f(glLoc.uDstSize, outW, outH);
+          gl.uniform1f(glLoc.uSharpen, lastPipelineParams.sharpen);
+          gl.uniform1f(glLoc.uDeblock, lastPipelineParams.deblock);
+          gl.uniform1f(glLoc.uAntiRing, lastPipelineParams.antiRing);
+          gl.uniform1f(glLoc.uDownscale, lastPipelineParams.downscale);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          return true;
+        } catch (err) {
+          if (err && (err.name === 'SecurityError' || String(err).includes('tainted'))) {
+            glBlockedByCors = true;
+            deactivateCanvasPipeline();
+          }
+          return false;
+        }
+      };
+
+      const stopCanvasLoop = () => {
+        glLoopActive = false;
+        if (glScheduleHandle) {
+          try {
+            if (glScheduleIsRvfc && typeof video.cancelVideoFrameCallback === 'function') {
+              video.cancelVideoFrameCallback(glScheduleHandle);
+            } else {
+              cancelAnimationFrame(glScheduleHandle);
+            }
+          } catch {}
+          glScheduleHandle = 0;
+        }
+      };
+
+      const deactivateCanvasPipeline = () => {
+        stopCanvasLoop();
+        if (renderCanvas) renderCanvas.classList.remove('active');
+        video.style.filter = '';
+        renderActiveSubtitleCues();
+      };
+
+      const scheduleNextFrame = () => {
+        if (!glLoopActive || !lastPipelineParams.active || document.hidden || video.paused || video.ended) {
+          glLoopActive = false;
+          glScheduleHandle = 0;
+          return;
+        }
+        if (typeof video.requestVideoFrameCallback === 'function') {
+          glScheduleIsRvfc = true;
+          glScheduleHandle = video.requestVideoFrameCallback(() => {
+            if (!glLoopActive) return;
+            drawProcessedVideoFrame();
+            scheduleNextFrame();
+          });
+        } else {
+          glScheduleIsRvfc = false;
+          glScheduleHandle = requestAnimationFrame(() => {
+            if (!glLoopActive) return;
+            drawProcessedVideoFrame();
+            scheduleNextFrame();
+          });
+        }
+      };
+
+      const configureQualityEngine = () => {
+        lastPipelineParams = computePipelineParams();
+        lastEffectiveOutH = lastPipelineParams.outH || (video.videoHeight || 0);
+        if (!lastPipelineParams.active) {
+          deactivateCanvasPipeline();
+          return;
+        }
+        if (renderCanvas.width !== lastPipelineParams.outW || renderCanvas.height !== lastPipelineParams.outH) {
+          renderCanvas.width = lastPipelineParams.outW;
+          renderCanvas.height = lastPipelineParams.outH;
+        }
+        const ok = drawProcessedVideoFrame();
+        if (ok) {
+          renderCanvas.classList.add('active');
+          syncMediaSurfaceOpacity(getEffectiveTrimStart() > 0 && !trimRevealDone ? '0' : '1');
+          applySmartVideoScale();
+          renderActiveSubtitleCues();
+          if (!video.paused && !video.ended && !document.hidden && !glLoopActive) {
+            glLoopActive = true;
+            scheduleNextFrame();
+          }
+        } else if (glBlockedByCors) {
+          const boostContrast = qualityPref === '1080p' ? 'contrast(1.05) saturate(1.04)' : '';
+          video.style.filter = boostContrast;
+          renderCanvas.classList.remove('active');
+          renderActiveSubtitleCues();
+        }
+      };
+
+      const findBestHlsLevelForPref = (levels, pref) => {
+        if (!Array.isArray(levels) || levels.length === 0) return { targetIdx: -1, capIdx: -1 };
+        const entries = levels.map((lvl, idx) => ({
+          idx,
+          h: Number(lvl && lvl.height) || 0,
+          bw: Number(lvl && lvl.bitrate) || 0,
+        }));
+        if (pref === 'auto') {
+          const under1080 = entries.filter((e) => e.h > 0 && e.h <= 1080);
+          under1080.sort((a, b) => b.h - a.h || b.bw - a.bw);
+          const capIdx = under1080.length > 0 && under1080.length < entries.length ? under1080[0].idx : -1;
+          return { targetIdx: -1, capIdx };
+        }
+        if (pref === 'saver') {
+          const sortedLow = entries.slice().sort((a, b) => (a.h || 9999) - (b.h || 9999) || a.bw - b.bw);
+          const minIdx = sortedLow[0] ? sortedLow[0].idx : 0;
+          return { targetIdx: minIdx, capIdx: minIdx };
+        }
+        const targetH = parseInt(pref, 10) || 1080;
+        const atOrBelow = entries.filter((e) => e.h > 0 && e.h <= targetH);
+        atOrBelow.sort((a, b) => b.h - a.h || b.bw - a.bw);
+        if (atOrBelow.length > 0) {
+          return { targetIdx: atOrBelow[0].idx, capIdx: atOrBelow[0].idx };
+        }
+        const above = entries.filter((e) => e.h > targetH);
+        above.sort((a, b) => a.h - b.h || a.bw - b.bw);
+        if (above.length > 0) {
+          return { targetIdx: above[0].idx, capIdx: above[0].idx };
+        }
+        return { targetIdx: -1, capIdx: -1 };
+      };
+
+      const applyQualitySelection = (nextPref, notifyParent) => {
+        qualityPref = normalizeQualityPref(nextPref);
+        if (activeHls && Array.isArray(activeHls.levels) && activeHls.levels.length > 0) {
+          const picked = findBestHlsLevelForPref(activeHls.levels, qualityPref);
+          activeHls.autoLevelCapping = picked.capIdx;
+          if (activeHls.currentLevel !== picked.targetIdx) {
+            activeHls.currentLevel = picked.targetIdx;
+          }
+        }
+        configureQualityEngine();
+        if (notifyParent) {
+          postToParent({ type: 'LOVEFLIX_QUALITY_CHANGE', qualityPref });
+        }
+        if (settingsOpen) renderSettingsBody();
+      };
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          stopCanvasLoop();
+        } else {
+          configureQualityEngine();
+        }
+      });
+      window.addEventListener('resize', () => {
+        if (qualityPref === 'auto') configureQualityEngine();
+      });
+
+      const getCurrentQualityText = () => {
+        const natH = video.videoHeight || 0;
+        const outH = lastEffectiveOutH || natH;
+        if (qualityPref === 'saver') return 'Baixa';
+        if (qualityPref === '1080p') return '1080p';
+        if (qualityPref === '720p') return '720p';
+        if (qualityPref === '480p') return '480p';
+        if (qualityPref === '360p') return '360p';
+        if (outH > 0) return 'Automática (' + outH + 'p)';
+        if (activeHls && Array.isArray(activeHls.levels) && activeHls.levels.length > 0) {
+          const autoLvl = activeHls.loadLevel >= 0 ? activeHls.levels[activeHls.loadLevel] : null;
+          if (autoLvl && autoLvl.height) {
+            return 'Automática (' + Math.min(1080, Number(autoLvl.height)) + 'p)';
+          }
+        }
         return 'Automática';
       };
 
@@ -1968,85 +2567,41 @@ export function renderDirectVideoHtml(
           panelHeaderIcon.className = 'panel-icon accent';
           panelHeaderTitle.textContent = 'Qualidade de Vídeo';
 
-          const levels = (activeHls && Array.isArray(activeHls.levels)) ? activeHls.levels : [];
-          const isAuto = qualityPref === 'auto' && (!activeHls || activeHls.currentLevel === -1);
-          panelBody.appendChild(
-            createRadioRow('Automática', isAuto, {
-              recommended: true,
-              onClick: () => {
-                qualityPref = 'auto';
-                if (activeHls) {
-                  activeHls.autoLevelCapping = -1;
-                  activeHls.currentLevel = -1;
-                }
-                renderSettingsBody();
-              },
-            })
-          );
-
-          if (levels.length > 0) {
-            const heightEntries = [];
-            const seenHeights = new Set();
-            levels.forEach((lvl, idx) => {
-              const h = Number(lvl && lvl.height) || 0;
-              if (h > 0 && !seenHeights.has(h)) {
-                seenHeights.add(h);
-                heightEntries.push({ h, idx });
-              }
-            });
-            heightEntries.sort((a, b) => b.h - a.h);
-
-            heightEntries.forEach(({ h, idx }) => {
-              const selected = qualityPref !== 'saver' && activeHls && activeHls.currentLevel === idx;
-              panelBody.appendChild(
-                createRadioRow(h + 'p', selected, {
-                  hdBadge: h >= 720,
-                  onClick: () => {
-                    qualityPref = h + 'p';
-                    if (activeHls) {
-                      activeHls.autoLevelCapping = -1;
-                      activeHls.currentLevel = idx;
-                    }
-                    renderSettingsBody();
-                  },
-                })
-              );
-            });
-          } else {
-            const natH = video.videoHeight || 1080;
+          QUALITY_TIERS.forEach((tier) => {
             panelBody.appendChild(
-              createRadioRow(natH + 'p', qualityPref !== 'auto' && qualityPref !== 'saver', {
-                hdBadge: natH >= 720,
+              createRadioRow(tier.label, qualityPref === tier.id, {
+                recommended: Boolean(tier.recommended),
+                hdBadge: Boolean(tier.hdBadge),
+                leafBadge: Boolean(tier.leafBadge),
                 onClick: () => {
-                  qualityPref = natH + 'p';
-                  renderSettingsBody();
+                  applyQualitySelection(tier.id, true);
                 },
               })
             );
-          }
+          });
 
-          panelBody.appendChild(
-            createRadioRow('Qualidade Baixa', qualityPref === 'saver', {
-              leafBadge: true,
-              onClick: () => {
-                qualityPref = 'saver';
-                if (activeHls && levels.length > 0) {
-                  let minIdx = 0;
-                  let minH = Infinity;
-                  levels.forEach((l, i) => {
-                    const hh = Number(l && l.height) || 9999;
-                    if (hh < minH) {
-                      minH = hh;
-                      minIdx = i;
-                    }
-                  });
-                  activeHls.autoLevelCapping = minIdx;
-                  activeHls.currentLevel = minIdx;
-                }
-                renderSettingsBody();
-              },
-            })
-          );
+          const natH = video.videoHeight || 0;
+          const outH = lastEffectiveOutH || natH;
+          if (natH > 0) {
+            const note = document.createElement('p');
+            note.className = 'muted-note';
+            if (qualityPref === '1080p') {
+              note.textContent = natH < 1000
+                ? 'Aprimoramento ativo: ' + natH + 'p → 1080p Full HD'
+                : 'Reprodução em 1080p Full HD (nitidez ativa)';
+            } else if (qualityPref === 'auto') {
+              note.textContent = outH > natH
+                ? 'Ajuste inteligente: ' + natH + 'p → ' + outH + 'p'
+                : 'Resolução ativa: ' + outH + 'p';
+            } else if (qualityPref === 'saver') {
+              note.textContent = 'Modo econômico ativo (' + outH + 'p)';
+            } else {
+              note.textContent = outH > natH
+                ? 'Aprimorado para ' + outH + 'p (fonte ' + natH + 'p)'
+                : 'Resolução real ativa: ' + outH + 'p';
+            }
+            panelBody.appendChild(note);
+          }
           return;
         }
 
@@ -2263,7 +2818,8 @@ export function renderDirectVideoHtml(
           }
           const hdBadge = document.createElement('span');
           hdBadge.className = 'pill-hd';
-          hdBadge.textContent = (video.videoHeight || 1080) >= 720 ? 'HD' : 'SD';
+          const infoH = lastEffectiveOutH || video.videoHeight || 1080;
+          hdBadge.textContent = infoH >= 1080 ? 'FHD' : infoH >= 720 ? 'HD' : 'SD';
           stats.appendChild(hdBadge);
           if (mediaMeta.genres) {
             const gSpan = document.createElement('span');
@@ -2570,7 +3126,7 @@ export function renderDirectVideoHtml(
         const trim = getEffectiveTrimStart();
         if (elapsed >= 12000 && (trim === 0 || (video.currentTime || 0) >= trim - 0.5)) {
           trimRevealDone = true;
-          video.style.opacity = '1';
+          syncMediaSurfaceOpacity('1');
           return;
         }
         setTimeout(() => scheduleTrimRevealCheck(startedAtMs), 120);
@@ -2590,6 +3146,7 @@ export function renderDirectVideoHtml(
           scheduleTrimRevealCheck(Date.now());
         }
         syncSubtitleTrackMode();
+        configureQualityEngine();
         updateControlIcons();
         updateTimelineUI();
         if (pendingRemoteState) {
@@ -2607,18 +3164,28 @@ export function renderDirectVideoHtml(
       video.addEventListener('canplay', () => {
         enforceTrimFloor();
         ensureAudibleIfNotUserMuted();
+        configureQualityEngine();
         if (getBufferedAhead() >= 0.8 || userPaused || holdingForIntro) {
           notifyParentReadyOnce();
         }
       });
       video.addEventListener('loadeddata', () => {
         enforceTrimFloor();
+        configureQualityEngine();
       });
       video.addEventListener('seeking', enforceTrimFloor);
-      video.addEventListener('enterpictureinpicture', updateControlIcons);
-      video.addEventListener('leavepictureinpicture', updateControlIcons);
+      video.addEventListener('enterpictureinpicture', () => {
+        updateControlIcons();
+        configureQualityEngine();
+      });
+      video.addEventListener('leavepictureinpicture', () => {
+        updateControlIcons();
+        configureQualityEngine();
+      });
 
       video.addEventListener('pause', () => {
+        stopCanvasLoop();
+        drawProcessedVideoFrame();
         updateControlIcons();
         if (!gatePaused && !video.ended && !playPending) {
           userPaused = true;
@@ -2639,6 +3206,7 @@ export function renderDirectVideoHtml(
 
       video.addEventListener('play', () => {
         enforceTrimFloor();
+        configureQualityEngine();
         updateControlIcons();
         if (!gatePaused) {
           userPaused = false;
@@ -2665,6 +3233,7 @@ export function renderDirectVideoHtml(
         const wasInternalTrim = applyingInternalTrimSeek;
         applyingInternalTrimSeek = false;
         enforceTrimFloor();
+        drawProcessedVideoFrame();
         isInitialAutoplay = false;
         updateTimelineUI();
         if (!applyingRemoteSync && !wasInternalTrim) {
@@ -2946,6 +3515,7 @@ export function renderDirectVideoHtml(
         ensureAudibleIfNotUserMuted();
         tapPlay.classList.remove('visible');
         enforceTrimFloor();
+        configureQualityEngine();
         notifyParentReadyOnce();
         updateControlIcons();
         if (!gatePaused) {
@@ -2963,6 +3533,7 @@ export function renderDirectVideoHtml(
       video.addEventListener('ended', () => {
         streamEnded = true;
         gatePaused = false;
+        stopCanvasLoop();
         hideSpinner();
         updateControlIcons();
         setControlsVisible(true, false);
@@ -3258,25 +3829,7 @@ export function renderDirectVideoHtml(
         };
 
         const applyPreferredQualityCap = () => {
-          const levels = hls.levels || [];
-          if (!levels.length) return;
-          if (qualityPref === '720p' || qualityPref === 'saver') {
-            const maxH = qualityPref === 'saver' ? 480 : 720;
-            let bestCapIdx = -1;
-            let bestHeight = -1;
-            levels.forEach((lvl, idx) => {
-              const h = Number(lvl && lvl.height) || 0;
-              if (h > 0 && h <= maxH && h > bestHeight) {
-                bestHeight = h;
-                bestCapIdx = idx;
-              }
-            });
-            if (bestCapIdx >= 0) {
-              hls.autoLevelCapping = bestCapIdx;
-            } else if (qualityPref === 'saver') {
-              hls.autoLevelCapping = 0;
-            }
-          }
+          applyQualitySelection(qualityPref, false);
         };
 
         hls.loadSource(src);
@@ -3292,6 +3845,7 @@ export function renderDirectVideoHtml(
         });
 
         hls.on(window.Hls.Events.LEVEL_SWITCHED, () => {
+          configureQualityEngine();
           if (settingsOpen && (settingsView === 'main' || settingsView === 'quality')) {
             renderSettingsBody();
           }

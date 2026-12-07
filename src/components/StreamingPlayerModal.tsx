@@ -73,7 +73,8 @@ export const StreamingPlayerModal: React.FC = () => {
     profile.subtitlePreference === 'always' || profile.subtitlePreference === 'off'
       ? profile.subtitlePreference
       : 'auto';
-  const preferredQuality: 'auto' | '1080p' | '720p' | 'saver' = profile.playbackQuality || 'auto';
+  const preferredQuality: 'auto' | '1080p' | '720p' | '480p' | '360p' | 'saver' =
+    profile.playbackQuality || 'auto';
 
   const [prefetchedImdb, setPrefetchedImdb] = useState<string | null>(null);
   const [resolvingImdb, setResolvingImdb] = useState(false);
@@ -144,6 +145,10 @@ export const StreamingPlayerModal: React.FC = () => {
   const lastIntroContentKeyRef = useRef<string | null>(null);
   const waitIntroStreamKeyRef = useRef<string | null>(null);
   const waitIntroFlagRef = useRef<boolean>(false);
+  const initialQualityRef = useRef<{
+    key: string;
+    val: 'auto' | '1080p' | '720p' | '480p' | '360p' | 'saver';
+  } | null>(null);
 
   const currentContentKey = activePlayer
     ? `${activePlayer.mediaType}-${activePlayer.id}-${activePlayer.season || 0}-${activePlayer.episode || 0}`
@@ -644,6 +649,21 @@ export const StreamingPlayerModal: React.FC = () => {
 
       if (d.type === 'LOVEFLIX_AUDIO_CHANGE') {
         updateProfile({ audioLanguage: d.audioPref === 'original' ? 'original' : 'pt' });
+        return;
+      }
+
+      if (d.type === 'LOVEFLIX_QUALITY_CHANGE') {
+        const q = d.qualityPref;
+        if (
+          q === 'auto' ||
+          q === '1080p' ||
+          q === '720p' ||
+          q === '480p' ||
+          q === '360p' ||
+          q === 'saver'
+        ) {
+          updateProfile({ playbackQuality: q });
+        }
         return;
       }
 
@@ -1338,11 +1358,15 @@ export const StreamingPlayerModal: React.FC = () => {
     const isUsingCustomNativePlayer = Boolean(
       useNativeExtractor && nativeCapturedStream && activePlayer.channel !== 1
     );
-    const streamIdentityKey = `${activePlayer.id}-${activePlayer.imdbId || 'tmdb'}-${activePlayer.channel}-${activePlayer.season || 0}-${activePlayer.episode || 0}-${preferredAudio}-${preferredSubtitles}-${preferredQuality}-${nativeCapturedStream?.sessionId || 'direct'}`;
+    const streamIdentityKey = `${activePlayer.id}-${activePlayer.imdbId || 'tmdb'}-${activePlayer.channel}-${activePlayer.season || 0}-${activePlayer.episode || 0}-${preferredAudio}-${preferredSubtitles}-${nativeCapturedStream?.sessionId || 'direct'}`;
     if (waitIntroStreamKeyRef.current !== streamIdentityKey) {
       waitIntroStreamKeyRef.current = streamIdentityKey;
       waitIntroFlagRef.current = activePlayer.channel === 1 && effectiveIsPlayingIntro;
     }
+    if (!initialQualityRef.current || initialQualityRef.current.key !== streamIdentityKey) {
+      initialQualityRef.current = { key: streamIdentityKey, val: preferredQuality };
+    }
+    const streamInitialQuality = initialQualityRef.current.val;
 
     let streamSrc: string | null = null;
     if (!resolvingActiveImdb) {
@@ -1361,7 +1385,7 @@ export const StreamingPlayerModal: React.FC = () => {
           kind: nativeCapturedStream.streamKind,
           audioPref: preferredAudio,
           subPref: preferredSubtitles,
-          qualityPref: preferredQuality,
+          qualityPref: streamInitialQuality,
           trimStart:
             activePlayer.channel === 2 && !nativeCapturedStream.bumperStripped ? '14.5' : '0',
         });
@@ -1402,7 +1426,7 @@ export const StreamingPlayerModal: React.FC = () => {
           channel: String(activePlayer.channel),
           audioPref: preferredAudio,
           subPref: preferredSubtitles,
-          qualityPref: preferredQuality,
+          qualityPref: streamInitialQuality,
           nofallback: '1',
         });
         if (superCdnType === 'tvshow') {

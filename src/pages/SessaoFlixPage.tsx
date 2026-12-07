@@ -83,7 +83,8 @@ export const SessaoFlixPage: React.FC = () => {
     profile.subtitlePreference === 'always' || profile.subtitlePreference === 'off'
       ? profile.subtitlePreference
       : 'auto';
-  const preferredQuality: 'auto' | '1080p' | '720p' | 'saver' = profile.playbackQuality || 'auto';
+  const preferredQuality: 'auto' | '1080p' | '720p' | '480p' | '360p' | 'saver' =
+    profile.playbackQuality || 'auto';
   const {
     peerId,
     isHost,
@@ -187,6 +188,10 @@ export const SessaoFlixPage: React.FC = () => {
   const waitIntroFlagRef = useRef<boolean>(false);
   const initialStartAtRef = useRef<number>(0);
   const initialPausedRef = useRef<boolean>(false);
+  const initialRoomQualityRef = useRef<{
+    key: string;
+    val: 'auto' | '1080p' | '720p' | '480p' | '360p' | 'saver';
+  } | null>(null);
   const hostLivePlaybackRef = useRef<{
     positionSec: number;
     paused: boolean;
@@ -1261,6 +1266,21 @@ export const SessaoFlixPage: React.FC = () => {
         return;
       }
 
+      if (d.type === 'LOVEFLIX_QUALITY_CHANGE') {
+        const q = d.qualityPref;
+        if (
+          q === 'auto' ||
+          q === '1080p' ||
+          q === '720p' ||
+          q === '480p' ||
+          q === '360p' ||
+          q === 'saver'
+        ) {
+          updateProfile({ playbackQuality: q });
+        }
+        return;
+      }
+
       if (d.type === 'LOVEFLIX_PLAYER_READY') {
         setIframeLoading(false);
       }
@@ -1448,7 +1468,7 @@ export const SessaoFlixPage: React.FC = () => {
 
   // Compute stream URL & identity key identically to StreamingPlayerModal
   const streamIdentityKey = syncedMedia
-    ? `${syncedMedia.tmdbId}-${effectiveRoomImdb || 'tmdb'}-${currentChannel}-${syncedMedia.season || 0}-${syncedMedia.episode || 0}-${preferredAudio}-${preferredSubtitles}-${preferredQuality}-${nativeCapturedStream?.sessionId || 'direct'}`
+    ? `${syncedMedia.tmdbId}-${effectiveRoomImdb || 'tmdb'}-${currentChannel}-${syncedMedia.season || 0}-${syncedMedia.episode || 0}-${preferredAudio}-${preferredSubtitles}-${nativeCapturedStream?.sessionId || 'direct'}`
     : '';
 
   if (!syncedMedia) {
@@ -1456,13 +1476,16 @@ export const SessaoFlixPage: React.FC = () => {
     waitIntroFlagRef.current = false;
     initialStartAtRef.current = 0;
     initialPausedRef.current = false;
+    initialRoomQualityRef.current = null;
   } else if (waitIntroStreamKeyRef.current !== streamIdentityKey) {
     waitIntroStreamKeyRef.current = streamIdentityKey;
     waitIntroFlagRef.current = currentChannel === 1 && effectiveIsPlayingIntro;
     const liveAtMount = !isHost && syncedPlayback ? getLiveRoomPositionSec(syncedPlayback) : 0;
     initialStartAtRef.current = liveAtMount > 1.5 ? Math.floor(liveAtMount) : 0;
     initialPausedRef.current = Boolean(!isHost && syncedPlayback?.paused);
+    initialRoomQualityRef.current = { key: streamIdentityKey, val: preferredQuality };
   }
+  const roomInitialQuality = initialRoomQualityRef.current?.val || preferredQuality;
 
   const streamSrc = useMemo(() => {
     if (!syncedMedia || resolvingRoomImdb) return null;
@@ -1482,7 +1505,7 @@ export const SessaoFlixPage: React.FC = () => {
         kind: nativeCapturedStream.streamKind,
         audioPref: preferredAudio,
         subPref: preferredSubtitles,
-        qualityPref: preferredQuality,
+        qualityPref: roomInitialQuality,
         trimStart:
           currentChannel === 2 && !nativeCapturedStream.bumperStripped ? '10' : '0',
       });
@@ -1529,7 +1552,7 @@ export const SessaoFlixPage: React.FC = () => {
       channel: String(currentChannel),
       audioPref: preferredAudio,
       subPref: preferredSubtitles,
-      qualityPref: preferredQuality,
+      qualityPref: roomInitialQuality,
       nofallback: '1',
     });
     if (superCdnType === 'tvshow') {
@@ -1569,7 +1592,7 @@ export const SessaoFlixPage: React.FC = () => {
     currentChannel,
     preferredAudio,
     preferredSubtitles,
-    preferredQuality,
+    roomInitialQuality,
     isUsingCustomNativePlayer,
     nativeCapturedStream,
     useNativeRoomExtractor,
