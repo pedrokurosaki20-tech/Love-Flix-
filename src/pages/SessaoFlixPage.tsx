@@ -22,9 +22,7 @@ import {
   X,
   Users,
 } from 'lucide-react';
-import sessaoHeroCinema from '../assets/images/sessao_hero_cinema_1796592430502.jpg';
-import profilesCinemaBg from '../assets/images/profiles_cinema_bg_1796592429801.jpg';
-import loginCinemaBg from '../assets/images/login_cinema_bg_1796554340776.jpg';
+import sessaoFlixBackdrop from '../assets/images/sessao_flix_backdrop_1796593058730.jpg';
 import { useExternalRoom } from '../context/ExternalRoomContext';
 import { useNavigation } from '../context/NavigationContext';
 import { useUserData } from '../context/UserDataContext';
@@ -2424,7 +2422,8 @@ export const SessaoFlixPage: React.FC = () => {
     const validSeasons = (tvDetail?.seasons || []).filter((s) => s.season_number > 0);
 
     return (
-      <div className="min-h-[85vh] py-8 px-4 sm:px-6 max-w-3xl mx-auto space-y-6">
+      <div className="w-full h-full overflow-y-auto">
+        <div className="py-6 pb-28 px-4 sm:px-6 max-w-3xl mx-auto space-y-6">
         <button
           type="button"
           onClick={() => setFlowState('search')}
@@ -2601,6 +2600,7 @@ export const SessaoFlixPage: React.FC = () => {
           })()}
         </div>
       </div>
+      </div>
     );
   }
 
@@ -2609,7 +2609,8 @@ export const SessaoFlixPage: React.FC = () => {
   // =========================================================================
   if (flowState === 'search') {
     return (
-      <div className="min-h-[85vh] py-8 px-4 sm:px-6 lg:px-10 max-w-5xl mx-auto space-y-6">
+      <div className="w-full h-full overflow-y-auto">
+        <div className="py-6 pb-28 px-4 sm:px-6 lg:px-10 max-w-5xl mx-auto space-y-6">
         {/* Back Button */}
         <button
           type="button"
@@ -2734,6 +2735,7 @@ export const SessaoFlixPage: React.FC = () => {
           </div>
         )}
       </div>
+      </div>
     );
   }
 
@@ -2743,36 +2745,37 @@ export const SessaoFlixPage: React.FC = () => {
   // - "Entrar em uma"
   // =========================================================================
   return (
-    <div className="relative min-h-[calc(100dvh-110px)] flex flex-col items-center justify-center px-4 sm:px-6 pt-2 pb-28 overflow-hidden select-none">
-      {/* Plano de fundo cinematográfico sutil integrado ao tema escuro do app */}
-      <div className="absolute inset-0 pointer-events-none overflow-hidden">
-        <img
-          src={profilesCinemaBg}
-          alt=""
-          aria-hidden="true"
-          referrerPolicy="no-referrer"
-          className="w-full h-full object-cover object-center opacity-35 md:opacity-25"
-        />
-        <img
-          src={loginCinemaBg}
-          alt=""
-          aria-hidden="true"
-          referrerPolicy="no-referrer"
-          className="w-full h-full object-cover object-bottom opacity-45 md:opacity-25 [mask-image:linear-gradient(to_top,black_0%,rgba(0,0,0,0.45)_22%,transparent_48%)]"
-        />
-        <div className="absolute inset-0 bg-gradient-to-b from-[#080808] via-[#080808]/30 to-[#080808]" />
-        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(8,8,8,0.1)_0%,rgba(8,8,8,0.88)_100%)]" />
+    <div className="relative flex-1 h-full min-h-0 w-full flex flex-col items-center justify-center overflow-hidden bg-[#080808] px-4 sm:px-6 pt-1 pb-[86px] sm:pb-[98px] select-none">
+      {/* Iluminação e elementos cinematográficos integrados sem bordas pretas */}
+      <div className="absolute inset-0 pointer-events-none flex justify-center overflow-hidden">
+        <div className="absolute inset-0 bg-[radial-gradient(ellipse_80%_46%_at_50%_28%,rgba(229,9,20,0.16),transparent_72%)]" />
+        <div className="relative w-full max-w-[520px] h-full md:[mask-image:linear-gradient(to_right,transparent,black_18%,black_82%,transparent)]">
+          <img
+            src={sessaoFlixBackdrop}
+            alt=""
+            aria-hidden="true"
+            referrerPolicy="no-referrer"
+            className="absolute inset-0 w-full h-full object-cover object-top mix-blend-screen opacity-80 [mask-image:linear-gradient(to_bottom,black_0%,transparent_28%)]"
+          />
+          <img
+            src={sessaoFlixBackdrop}
+            alt=""
+            aria-hidden="true"
+            referrerPolicy="no-referrer"
+            className="absolute inset-0 w-full h-full object-cover object-bottom mix-blend-screen opacity-95 [mask-image:linear-gradient(to_top,black_0%,black_20%,transparent_40%)]"
+          />
+        </div>
       </div>
 
-      <div className="relative z-10 w-full max-w-[340px] sm:max-w-[380px] mx-auto space-y-5 text-center">
-        {/* Arte principal: Coração Play 3D + Claquete + Fita de Cinema */}
-        <div className="relative w-[225px] sm:w-[270px] mx-auto -mb-2 pointer-events-none select-none">
-          <div className="absolute inset-4 rounded-full bg-[#E50914]/25 blur-3xl" />
+      {/* Grupo centralizado e organizado: Arte 3D + Título + Subtítulo + 2 botões */}
+      <div className="relative z-10 w-full max-w-[340px] sm:max-w-[380px] mx-auto flex flex-col items-center text-center gap-3.5 sm:gap-5">
+        {/* Arte principal central: Coração Play 3D + Claquete + Fita de Cinema */}
+        <div className="relative w-[265px] sm:w-[320px] aspect-[10/9] max-h-[33dvh] shrink-0 mx-auto flex items-center justify-center pointer-events-none select-none">
           <img
-            src={sessaoHeroCinema}
+            src={sessaoFlixBackdrop}
             alt="Sessão Flix"
             referrerPolicy="no-referrer"
-            className="relative w-full h-auto object-contain mix-blend-lighten [mask-image:radial-gradient(ellipse_at_center,black_58%,transparent_96%)]"
+            className="w-full h-full object-cover object-[50%_35%] mix-blend-screen brightness-110 contrast-105 [mask-image:radial-gradient(closest-side,black_54%,transparent_98%)]"
             onError={(e) => {
               e.currentTarget.classList.add('hidden');
             }}
@@ -2780,24 +2783,24 @@ export const SessaoFlixPage: React.FC = () => {
         </div>
 
         {/* Título e Subtítulo */}
-        <div className="space-y-2.5">
-          <h1 className="font-display text-[28px] sm:text-4xl font-extrabold leading-[1.12] tracking-tight text-white">
+        <div className="space-y-2">
+          <h1 className="font-display text-[28px] sm:text-4xl font-extrabold leading-[1.1] tracking-tight text-white">
             Assista Junto em
             <br />
             <span className="text-[#E50914]">Tempo Real</span>
           </h1>
-          <p className="text-[13px] sm:text-sm text-[#B8B8BC] max-w-[290px] mx-auto leading-snug">
+          <p className="text-[13px] sm:text-sm text-[#C4C4C9] max-w-[285px] mx-auto leading-snug">
             Convide seus amigos e curtam seus filmes e séries juntos!
           </p>
         </div>
 
         {/* Botões principais em cápsula */}
-        <div className="w-full max-w-[300px] sm:max-w-[320px] mx-auto space-y-3 pt-1">
+        <div className="w-full max-w-[296px] sm:max-w-[320px] mx-auto space-y-3 pt-0.5">
           {/* Button 1: Criar uma sala */}
           <button
             type="button"
             onClick={() => setFlowState('search')}
-            className="w-full h-[50px] rounded-full border border-[#FF4F5A]/55 bg-gradient-to-r from-[#FF1E2D] via-[#D80814] to-[#9E040C] hover:brightness-110 px-5 text-white text-[15px] font-bold flex items-center justify-between shadow-[0_0_26px_rgba(229,9,20,0.44)] transition-all active:scale-[0.98] cursor-pointer"
+            className="w-full h-[48px] sm:h-[50px] rounded-full border border-[#FF4F5A]/55 bg-gradient-to-r from-[#FF1E2D] via-[#D80814] to-[#9E040C] hover:brightness-110 px-5 text-white text-[15px] font-bold flex items-center justify-between shadow-[0_0_26px_rgba(229,9,20,0.46)] transition-all active:scale-[0.98] cursor-pointer"
           >
             <span className="w-4 shrink-0" aria-hidden="true" />
             <span className="flex items-center gap-2.5">
@@ -2810,8 +2813,11 @@ export const SessaoFlixPage: React.FC = () => {
           {/* Button 2: Entrar em uma */}
           <button
             type="button"
-            onClick={() => setFlowState(flowState === 'join' ? 'initial' : 'join')}
-            className="w-full h-[50px] rounded-full border border-[#96141C]/90 bg-[#0D0607]/85 hover:bg-[#1A090C] hover:border-[#FF253A] px-5 text-white text-[15px] font-semibold flex items-center justify-between shadow-[0_0_18px_rgba(229,9,20,0.16)] transition-all active:scale-[0.98] cursor-pointer"
+            onClick={() => {
+              if (joinError) setJoinError(null);
+              setFlowState('join');
+            }}
+            className="w-full h-[48px] sm:h-[50px] rounded-full border border-[#B01822]/90 bg-[#0D0607]/88 hover:bg-[#1A090C] hover:border-[#FF253A] px-5 text-white text-[15px] font-semibold flex items-center justify-between shadow-[0_0_20px_rgba(229,9,20,0.2)] transition-all active:scale-[0.98] cursor-pointer"
           >
             <span className="w-4 shrink-0" aria-hidden="true" />
             <span className="flex items-center gap-2.5">
@@ -2821,46 +2827,99 @@ export const SessaoFlixPage: React.FC = () => {
             <ChevronRight className="w-4 h-4 text-white/80 shrink-0" />
           </button>
         </div>
+      </div>
 
-        {/* Sub-form: Appears only if user tapped "Entrar em uma" */}
-        {flowState === 'join' && (
+      {/* Modal fluido para digitar o código da sala sem deslocar a tela nem colidir com o teclado */}
+      {flowState === 'join' && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-start sm:items-center justify-center pt-16 sm:pt-0 px-4 animate-fade-in"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setFlowState('initial');
+              if (joinError) setJoinError(null);
+            }
+          }}
+        >
           <form
             onSubmit={handleJoinExistingRoom}
-            className="p-5 rounded-2xl bg-[#110A0B]/95 border border-[#96141C]/50 shadow-[0_14px_34px_rgba(0,0,0,0.75)] space-y-3 text-left animate-fade-in"
+            className="relative w-full max-w-[360px] rounded-[24px] bg-[#10090A]/95 border border-[#E50914]/45 shadow-[0_24px_60px_rgba(0,0,0,0.92),0_0_32px_rgba(229,9,20,0.22)] p-6 space-y-4 text-center animate-scale-up"
           >
-            <label className="text-xs font-bold text-white/85 block">
-              Digite o código da sala:
-            </label>
-            <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setFlowState('initial');
+                if (joinError) setJoinError(null);
+              }}
+              aria-label="Fechar"
+              className="absolute right-4 top-4 w-8 h-8 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white/75 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <div className="space-y-1.5 pt-1">
+              <div className="w-11 h-11 rounded-2xl bg-[#E50914]/15 border border-[#E50914]/40 text-[#FF3848] flex items-center justify-center mx-auto">
+                <LogIn className="w-5 h-5" />
+              </div>
+              <h2 className="font-display text-lg font-extrabold text-white tracking-tight">
+                Entrar em uma sala
+              </h2>
+              <p className="text-xs text-[#A9A8AD]">
+                Digite o código da sala para assistir junto
+              </p>
+            </div>
+
+            <div className="space-y-2.5 text-left">
               <input
                 type="text"
                 autoFocus
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                enterKeyHint="go"
                 value={inputRoomCode}
                 onChange={(e) => {
                   setInputRoomCode(e.target.value.toUpperCase());
                   if (joinError) setJoinError(null);
                 }}
                 placeholder="Ex: FLIX-4829"
-                className="flex-1 h-11 px-4 rounded-xl bg-[#181012] border border-white/15 text-sm font-mono font-bold text-white placeholder:text-[#A1A1A1]/50 focus:border-[#E50914] focus:outline-none tracking-wider uppercase"
+                className="w-full h-12 px-4 rounded-2xl bg-[#1A1012] border border-[#E50914]/45 focus:border-[#FF253A] focus:outline-none text-center text-base font-mono font-bold text-white placeholder:text-white/35 placeholder:font-sans placeholder:font-medium placeholder:tracking-normal tracking-[0.16em] uppercase transition-colors"
               />
+              {joinError && (
+                <p className="text-xs font-semibold text-[#FF7A83] text-center">
+                  {joinError}
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2 pt-1">
               <button
                 type="submit"
                 disabled={!inputRoomCode.trim() || isSubmitting || connecting}
-                className="px-5 h-11 rounded-xl bg-gradient-to-r from-[#FF1E2D] to-[#C80612] hover:brightness-110 text-white text-xs font-extrabold disabled:opacity-40 transition-all active:scale-95 cursor-pointer flex items-center justify-center shrink-0"
+                className="w-full h-12 rounded-full border border-[#FF4F5A]/55 bg-gradient-to-r from-[#FF1E2D] via-[#D80814] to-[#9E040C] hover:brightness-110 text-white text-sm font-bold disabled:opacity-40 shadow-[0_0_22px_rgba(229,9,20,0.38)] transition-all active:scale-[0.98] cursor-pointer flex items-center justify-center gap-2"
               >
                 {isSubmitting || connecting ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
-                  <span>Entrar</span>
+                  <>
+                    <span>Entrar na sala</span>
+                    <ChevronRight className="w-4 h-4" />
+                  </>
                 )}
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFlowState('initial');
+                  if (joinError) setJoinError(null);
+                }}
+                className="w-full py-2 text-xs font-medium text-[#8E8C92] hover:text-white transition-colors cursor-pointer"
+              >
+                Cancelar
+              </button>
             </div>
-            {joinError && (
-              <p className="text-xs font-semibold text-[#FF7A83]">{joinError}</p>
-            )}
           </form>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 };

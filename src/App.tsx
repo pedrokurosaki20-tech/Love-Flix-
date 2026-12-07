@@ -135,6 +135,8 @@ const AppWorkspace: React.FC = () => {
   }
 
   const isActiveWatchRoom = isConnected && !isPickerMode;
+  const isSessaoFlixRoute = route.page === 'sessao-flix';
+  const lockViewportScroll = isActiveWatchRoom || isSessaoFlixRoute;
 
   const renderPage = () => {
     if (isActiveWatchRoom) {
@@ -184,13 +186,19 @@ const AppWorkspace: React.FC = () => {
   return (
     <div
       className={`bg-[#080808] text-white flex flex-col ${
-        isActiveWatchRoom ? 'h-[100dvh] overflow-hidden' : 'min-h-[100dvh]'
+        lockViewportScroll
+          ? 'h-[100dvh] max-h-[100dvh] overflow-hidden overscroll-none'
+          : 'min-h-[100dvh]'
       }`}
     >
       {!isActiveWatchRoom && <Header />}
 
       {/* Main Streaming Viewport */}
-      <main className={`flex-1 min-w-0 ${isActiveWatchRoom ? 'min-h-0' : ''}`}>
+      <main
+        className={`flex-1 min-w-0 flex flex-col ${
+          lockViewportScroll ? 'min-h-0 overflow-hidden' : ''
+        }`}
+      >
         <AnimatePresence mode="wait">
           <motion.div
             key={pageTransitionKey}
@@ -198,13 +206,14 @@ const AppWorkspace: React.FC = () => {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+            className={lockViewportScroll ? 'flex-1 flex flex-col min-h-0 overflow-hidden' : undefined}
           >
             {renderPage()}
           </motion.div>
         </AnimatePresence>
       </main>
 
-      {!isActiveWatchRoom && <Footer />}
+      {!lockViewportScroll && <Footer />}
 
       {/* Floating Capsule Dock & Interactive Modals */}
       {!isActiveWatchRoom && (
