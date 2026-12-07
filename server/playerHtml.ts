@@ -190,7 +190,7 @@ export function renderDirectVideoHtml(
       height: 100%;
       object-fit: contain;
       object-position: center;
-      background: #000000;
+      background: transparent;
       pointer-events: none;
       transform-origin: center center;
       transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
@@ -1586,6 +1586,7 @@ export function renderDirectVideoHtml(
         if (trimRevealDone) return true;
         if (isTrimPositionReached()) {
           trimRevealDone = true;
+          if (typeof drawProcessedVideoFrame === 'function') drawProcessedVideoFrame();
           syncMediaSurfaceOpacity('1');
           return true;
         }
@@ -1927,26 +1928,49 @@ export function renderDirectVideoHtml(
       };
 
       let gl = null;
-      let glProg = null;
+      let glProg1 = null;
+      let glProg2 = null;
       let glTex = null;
-      let glLoc = null;
+      let glFbo = null;
+      let glFboTex = null;
+      let glFboW = 0;
+      let glFboH = 0;
+      let glLoc1 = null;
+      let glLoc2 = null;
       let glInitTried = false;
       let glBlockedByCors = false;
+      let glUse2dFallback = false;
+      let ctx2d = null;
       let glLoopActive = false;
       let glScheduleHandle = 0;
-      let glScheduleIsRvfc = false;
+      let glRvfcHandle = 0;
+      let hasNewRvfcFrame = false;
+      let lastDrawnTime = -1;
       let lastEffectiveOutH = 0;
       let lastPipelineParams = {
         active: false,
         outW: 0,
         outH: 0,
-        sharpen: 0,
         deblock: 0,
-        antiRing: 0.7,
+        edgeTighten: 0,
+        fineSharp: 0,
+        medClarity: 0,
+        polish: 0,
+        antiRing: 0.78,
         downscale: 0,
       };
 
-      const VS_SRC = [
+      const VS_FLIP_SRC = [
+        '#version 300 es',
+        'in vec2 aPos;',
+        'out vec2 vUv;',
+        'void main() {',
+        '  vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);',
+        '  gl_Position = vec4(aPos, 0.0, 1.0);',
+        '}',
+      ].join('\\n');
+
+      const VS_PASS_SRC = [
         '#version 300 es',
         'in vec2 aPos;',
         'out vec2 vUv;',
@@ -1956,13 +1980,12 @@ export function renderDirectVideoHtml(
         '}',
       ].join('\\n');
 
-      const FS_SRC = [
+      const FS_PASS1_SRC = [
         '#version 300 es',
         'precision highp float;',
         'uniform sampler2D uTex;',
         'uniform vec2 uSrcSize;',
         'uniform vec2 uDstSize;',
-        'uniform float uSharpen;',
         'uniform float uDeblock;',
         'uniform float uAntiRing;',
         'uniform float uDownscale;',
@@ -1974,7 +1997,6 @@ export function renderDirectVideoHtml(
         '  vec2 tc = floor(pos - 0.5) + 0.5;',
         '  vec2 f = pos - tc;',
         '  vec2 f2 = f * f;',
-        '  vec2 f3 = f2 * f;',
         '  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));',
         '  vec2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);',
         '  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));',
@@ -2022,32 +2044,127 @@ export function renderDirectVideoHtml(
         '    return;',
         '  }',
         '  vec3 color = sampleCatmullRom(vUv, uSrcSize, invSrc);',
-        '  vec2 sStep = max(1.0 / max(uDstSize, vec2(1.0)), invSrc * 0.65);',
-        '  vec3 cN = texture(uTex, vUv + vec2(0.0, -sStep.y)).rgb;',
-        '  vec3 cS = texture(uTex, vUv + vec2(0.0, sStep.y)).rgb;',
-        '  vec3 cW = texture(uTex, vUv + vec2(-sStep.x, 0.0)).rgb;',
-        '  vec3 cE = texture(uTex, vUv + vec2(sStep.x, 0.0)).rgb;',
         '  if (uDeblock > 0.01) {',
-        '    vec3 avg4 = (cN + cS + cW + cE) * 0.25;',
-        '    float diff = length(color - avg4);',
-        '    float smoothW = uDeblock * (1.0 - smoothstep(0.014, 0.072, diff));',
-        '    color = mix(color, avg4, smoothW);',
+        '    vec3 sN = texture(uTex, vUv + vec2(0.0, -invSrc.y)).rgb;',
+        '    vec3 sS = texture(uTex, vUv + vec2(0.0, invSrc.y)).rgb;',
+        '    vec3 sW = texture(uTex, vUv + vec2(-invSrc.x, 0.0)).rgb;',
+        '    vec3 sE = texture(uTex, vUv + vec2(invSrc.x, 0.0)).rgb;',
+        '    float gLen = length(vec2(getLuma(sE) - getLuma(sW), getLuma(sS) - getLuma(sN)));',
+        '    float flatness = 1.0 - smoothstep(0.016, 0.09, gLen);',
+        '    if (flatness > 0.01) {',
+        '      vec3 dN = sN - color;',
+        '      vec3 dS = sS - color;',
+        '      vec3 dW = sW - color;',
+        '      vec3 dE = sE - color;',
+        '      float wN = exp(-dot(dN, dN) * 260.0);',
+        '      float wS = exp(-dot(dS, dS) * 260.0);',
+        '      float wW = exp(-dot(dW, dW) * 260.0);',
+        '      float wE = exp(-dot(dE, dE) * 260.0);',
+        '      float wSum = 1.0 + wN + wS + wW + wE;',
+        '      vec3 bilat = (color + sN * wN + sS * wS + sW * wW + sE * wE) / wSum;',
+        '      color = mix(color, bilat, uDeblock * flatness);',
+        '    }',
         '  }',
-        '  if (uSharpen > 0.01) {',
-        '    float lC = getLuma(color);',
-        '    float lN = getLuma(cN);',
-        '    float lS = getLuma(cS);',
-        '    float lW = getLuma(cW);',
-        '    float lE = getLuma(cE);',
-        '    float minL = min(lC, min(min(lN, lS), min(lW, lE)));',
-        '    float maxL = max(lC, max(max(lN, lS), max(lW, lE)));',
-        '    float amp = clamp(min(minL, 1.0 - maxL) / max(maxL, 1e-4), 0.0, 1.0);',
-        '    float w = sqrt(amp) * (-0.175 * uSharpen);',
-        '    float sharpL = (lC + w * (lN + lS + lW + lE)) / max(1.0 + 4.0 * w, 0.24);',
-        '    sharpL = clamp(sharpL, minL * 0.94, min(1.0, maxL * 1.04));',
-        '    color = clamp(color + vec3(sharpL - lC), 0.0, 1.0);',
+        '  fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);',
+        '}',
+      ].join('\\n');
+
+      const FS_PASS2_SRC = [
+        '#version 300 es',
+        'precision highp float;',
+        'uniform sampler2D uTex;',
+        'uniform vec2 uDstSize;',
+        'uniform float uEdgeTighten;',
+        'uniform float uFineSharp;',
+        'uniform float uMedClarity;',
+        'uniform float uPolish;',
+        'in vec2 vUv;',
+        'out vec4 fragColor;',
+        'float getLuma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }',
+        'void main() {',
+        '  vec2 px = 1.0 / max(uDstSize, vec2(1.0));',
+        '  vec3 baseColor = texture(uTex, vUv).rgb;',
+        '  if (uEdgeTighten <= 0.005 && uFineSharp <= 0.005 && uMedClarity <= 0.005 && uPolish <= 0.005) {',
+        '    fragColor = vec4(baseColor, 1.0);',
+        '    return;',
         '  }',
-        '  fragColor = vec4(color, 1.0);',
+        '  vec2 sampleUv = vUv;',
+        '  if (uEdgeTighten > 0.01) {',
+        '    float lC0 = getLuma(baseColor);',
+        '    float lN0 = getLuma(texture(uTex, vUv + vec2(0.0, -px.y)).rgb);',
+        '    float lS0 = getLuma(texture(uTex, vUv + vec2(0.0, px.y)).rgb);',
+        '    float lW0 = getLuma(texture(uTex, vUv + vec2(-px.x, 0.0)).rgb);',
+        '    float lE0 = getLuma(texture(uTex, vUv + vec2(px.x, 0.0)).rgb);',
+        '    float lNW0 = getLuma(texture(uTex, vUv + vec2(-px.x, -px.y)).rgb);',
+        '    float lNE0 = getLuma(texture(uTex, vUv + vec2(px.x, -px.y)).rgb);',
+        '    float lSW0 = getLuma(texture(uTex, vUv + vec2(-px.x, px.y)).rgb);',
+        '    float lSE0 = getLuma(texture(uTex, vUv + vec2(px.x, px.y)).rgb);',
+        '    float gx = (lNE0 + 2.0 * lE0 + lSE0) - (lNW0 + 2.0 * lW0 + lSW0);',
+        '    float gy = (lSW0 + 2.0 * lS0 + lSE0) - (lNW0 + 2.0 * lN0 + lNE0);',
+        '    float gMag = length(vec2(gx, gy));',
+        '    float gLen = gMag * 0.25;',
+        '    if (gLen > 0.014) {',
+        '      vec2 gradDir = vec2(gx, gy) / max(gMag, 1e-4);',
+        '      vec2 stepUv = gradDir * px * 1.45;',
+        '      float lPlus = getLuma(texture(uTex, vUv + stepUv).rgb);',
+        '      float lMinus = getLuma(texture(uTex, vUv - stepUv).rgb);',
+        '      if ((lPlus - lC0) * (lC0 - lMinus) > 0.0) {',
+        '        float d2 = (lPlus + lMinus) - 2.0 * lC0;',
+        '        float mono = clamp(abs(lPlus - lMinus) / (abs(lPlus - lMinus) + abs(d2) + 0.025), 0.0, 1.0);',
+        '        float edgeMask = smoothstep(0.014, 0.14, gLen);',
+        '        float shiftPx = clamp(d2 * 9.5, -1.0, 1.0) * mono * edgeMask * uEdgeTighten;',
+        '        sampleUv = clamp(vUv - gradDir * px * shiftPx, vec2(0.0), vec2(1.0));',
+        '      }',
+        '    }',
+        '  }',
+        '  vec3 color = texture(uTex, sampleUv).rgb;',
+        '  float lC = getLuma(color);',
+        '  float lN = getLuma(texture(uTex, sampleUv + vec2(0.0, -px.y)).rgb);',
+        '  float lS = getLuma(texture(uTex, sampleUv + vec2(0.0, px.y)).rgb);',
+        '  float lW = getLuma(texture(uTex, sampleUv + vec2(-px.x, 0.0)).rgb);',
+        '  float lE = getLuma(texture(uTex, sampleUv + vec2(px.x, 0.0)).rgb);',
+        '  float minL = min(lC, min(min(lN, lS), min(lW, lE)));',
+        '  float maxL = max(lC, max(max(lN, lS), max(lW, lE)));',
+        '  float amp = clamp(min(minL, 1.0 - maxL) / max(maxL, 1e-4), 0.0, 1.0);',
+        '  float lumaDelta = 0.0;',
+        '  if (uFineSharp > 0.01) {',
+        '    float fineAvg = (lN + lS + lW + lE) * 0.25;',
+        '    float fineMask = smoothstep(0.006, 0.045, abs(lC - fineAvg));',
+        '    float w = sqrt(amp) * (-0.36 * uFineSharp);',
+        '    float rcasL = (lC + w * (lN + lS + lW + lE)) / max(1.0 + 4.0 * w, 0.28);',
+        '    float unsharpFine = (lC - fineAvg) * (0.48 * uFineSharp * fineMask);',
+        '    float fineTarget = clamp(rcasL + unsharpFine, max(0.0, minL - 0.045), min(1.0, maxL + 0.045));',
+        '    lumaDelta += (fineTarget - lC);',
+        '  }',
+        '  if (uMedClarity > 0.01) {',
+        '    vec2 m = px * 1.85;',
+        '    float lMC1 = getLuma(texture(uTex, sampleUv + vec2(-m.x, 0.0)).rgb);',
+        '    float lMC2 = getLuma(texture(uTex, sampleUv + vec2(m.x, 0.0)).rgb);',
+        '    float lMC3 = getLuma(texture(uTex, sampleUv + vec2(0.0, -m.y)).rgb);',
+        '    float lMC4 = getLuma(texture(uTex, sampleUv + vec2(0.0, m.y)).rgb);',
+        '    float lMD1 = getLuma(texture(uTex, sampleUv + vec2(-m.x, -m.y) * 0.72).rgb);',
+        '    float lMD2 = getLuma(texture(uTex, sampleUv + vec2(m.x, -m.y) * 0.72).rgb);',
+        '    float lMD3 = getLuma(texture(uTex, sampleUv + vec2(-m.x, m.y) * 0.72).rgb);',
+        '    float lMD4 = getLuma(texture(uTex, sampleUv + vec2(m.x, m.y) * 0.72).rgb);',
+        '    float medAvg = (lMC1 + lMC2 + lMC3 + lMC4 + lMD1 + lMD2 + lMD3 + lMD4) * 0.125;',
+        '    float rawMed = lC - medAvg;',
+        '    float medMask = smoothstep(0.008, 0.06, abs(rawMed)) * (0.4 + 0.6 * sqrt(amp));',
+        '    lumaDelta += clamp(rawMed * uMedClarity * medMask, -0.095, 0.095);',
+        '  }',
+        '  if (abs(lumaDelta) > 1e-4) {',
+        '    vec3 additive = clamp(color + vec3(lumaDelta), 0.0, 1.0);',
+        '    float ratio = clamp((lC + lumaDelta) / max(lC, 0.02), 0.62, 1.48);',
+        '    vec3 scaled = clamp(color * ratio, 0.0, 1.0);',
+        '    color = mix(additive, scaled, smoothstep(0.03, 0.14, lC));',
+        '  }',
+        '  if (uPolish > 0.005) {',
+        '    vec3 sCurve = color * color * (3.0 - 2.0 * color);',
+        '    color = mix(color, sCurve, uPolish);',
+        '    float finalL = getLuma(color);',
+        '    float satScale = 1.0 + (uPolish * 0.7) * (1.0 - abs(finalL * 2.0 - 1.0));',
+        '    color = clamp(vec3(finalL) + (color - vec3(finalL)) * satScale, 0.0, 1.0);',
+        '  }',
+        '  fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);',
         '}',
       ].join('\\n');
 
@@ -2063,124 +2180,251 @@ export function renderDirectVideoHtml(
         return sh;
       };
 
-      const ensureWebGlPipeline = () => {
-        if (glBlockedByCors || !renderCanvas) return false;
-        if (gl && glProg && glTex) return true;
-        if (glInitTried && !gl) return false;
-        glInitTried = true;
-        try {
-          const ctx = renderCanvas.getContext('webgl2', {
-            alpha: false,
-            antialias: false,
-            depth: false,
-            stencil: false,
-            powerPreference: 'high-performance',
-            preserveDrawingBuffer: false,
-          });
-          if (!ctx) return false;
-          const vs = compileShader(ctx, ctx.VERTEX_SHADER, VS_SRC);
-          const fs = compileShader(ctx, ctx.FRAGMENT_SHADER, FS_SRC);
-          if (!vs || !fs) return false;
-          const prog = ctx.createProgram();
-          ctx.attachShader(prog, vs);
-          ctx.attachShader(prog, fs);
-          ctx.linkProgram(prog);
-          ctx.deleteShader(vs);
-          ctx.deleteShader(fs);
-          if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) {
-            ctx.deleteProgram(prog);
-            return false;
-          }
-          const buf = ctx.createBuffer();
-          ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
-          ctx.bufferData(
-            ctx.ARRAY_BUFFER,
-            new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
-            ctx.STATIC_DRAW
-          );
-          const posLoc = ctx.getAttribLocation(prog, 'aPos');
-          ctx.enableVertexAttribArray(posLoc);
-          ctx.vertexAttribPointer(posLoc, 2, ctx.FLOAT, false, 0, 0);
+      const buildProgram = (glCtx, vsSrc, fsSrc) => {
+        const vs = compileShader(glCtx, glCtx.VERTEX_SHADER, vsSrc);
+        const fs = compileShader(glCtx, glCtx.FRAGMENT_SHADER, fsSrc);
+        if (!vs || !fs) return null;
+        const prog = glCtx.createProgram();
+        glCtx.attachShader(prog, vs);
+        glCtx.attachShader(prog, fs);
+        glCtx.linkProgram(prog);
+        glCtx.deleteShader(vs);
+        glCtx.deleteShader(fs);
+        if (!glCtx.getProgramParameter(prog, glCtx.LINK_STATUS)) {
+          glCtx.deleteProgram(prog);
+          return null;
+        }
+        return prog;
+      };
 
-          const tex = ctx.createTexture();
-          ctx.bindTexture(ctx.TEXTURE_2D, tex);
-          ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE);
-          ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE);
-          ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.LINEAR);
-          ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.LINEAR);
-
-          gl = ctx;
-          glProg = prog;
-          glTex = tex;
-          glLoc = {
-            uTex: ctx.getUniformLocation(prog, 'uTex'),
-            uSrcSize: ctx.getUniformLocation(prog, 'uSrcSize'),
-            uDstSize: ctx.getUniformLocation(prog, 'uDstSize'),
-            uSharpen: ctx.getUniformLocation(prog, 'uSharpen'),
-            uDeblock: ctx.getUniformLocation(prog, 'uDeblock'),
-            uAntiRing: ctx.getUniformLocation(prog, 'uAntiRing'),
-            uDownscale: ctx.getUniformLocation(prog, 'uDownscale'),
-          };
-          renderCanvas.addEventListener('webglcontextlost', (e) => {
-            e.preventDefault();
-            gl = null;
-            glProg = null;
-            glTex = null;
-            glInitTried = false;
-          });
-          return true;
-        } catch {
+      const ensureWebGlFbo = (w, h) => {
+        if (!gl || !glFbo || !glFboTex) return false;
+        if (glFboW === w && glFboH === h) return true;
+        glFboW = w;
+        glFboH = h;
+        gl.bindTexture(gl.TEXTURE_2D, glFboTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo);
+        const fboOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        if (!fboOk) {
           gl = null;
+          glProg1 = null;
+          glProg2 = null;
+          glFbo = null;
+          glFboTex = null;
+          glFboW = 0;
+          glFboH = 0;
+          try {
+            ctx2d = renderCanvas.getContext('2d', { alpha: false });
+            if (ctx2d) glUse2dFallback = true;
+          } catch {}
           return false;
         }
+        return true;
+      };
+
+      const ensureWebGlPipeline = () => {
+        if (glBlockedByCors || !renderCanvas) return false;
+        if (gl && glProg1 && glProg2 && glTex && glFbo) return true;
+        if (glInitTried && !gl && !glUse2dFallback) return false;
+        if (!glInitTried) {
+          glInitTried = true;
+          try {
+            const ctx = renderCanvas.getContext('webgl2', {
+              alpha: false,
+              antialias: false,
+              depth: false,
+              stencil: false,
+              powerPreference: 'high-performance',
+              preserveDrawingBuffer: false,
+            });
+            if (ctx) {
+              const p1 = buildProgram(ctx, VS_FLIP_SRC, FS_PASS1_SRC);
+              const p2 = buildProgram(ctx, VS_PASS_SRC, FS_PASS2_SRC);
+              if (p1 && p2) {
+                const buf = ctx.createBuffer();
+                ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
+                ctx.bufferData(
+                  ctx.ARRAY_BUFFER,
+                  new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+                  ctx.STATIC_DRAW
+                );
+                const posLoc1 = ctx.getAttribLocation(p1, 'aPos');
+                const posLoc2 = ctx.getAttribLocation(p2, 'aPos');
+                if (posLoc1 >= 0) {
+                  ctx.enableVertexAttribArray(posLoc1);
+                  ctx.vertexAttribPointer(posLoc1, 2, ctx.FLOAT, false, 0, 0);
+                }
+                if (posLoc2 >= 0 && posLoc2 !== posLoc1) {
+                  ctx.enableVertexAttribArray(posLoc2);
+                  ctx.vertexAttribPointer(posLoc2, 2, ctx.FLOAT, false, 0, 0);
+                }
+
+                const tex = ctx.createTexture();
+                ctx.bindTexture(ctx.TEXTURE_2D, tex);
+                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE);
+                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE);
+                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.LINEAR);
+                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.LINEAR);
+
+                const fboTex = ctx.createTexture();
+                ctx.bindTexture(ctx.TEXTURE_2D, fboTex);
+                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE);
+                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE);
+                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.LINEAR);
+                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.LINEAR);
+
+                const fbo = ctx.createFramebuffer();
+                ctx.bindFramebuffer(ctx.FRAMEBUFFER, fbo);
+                ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, fboTex, 0);
+                ctx.bindFramebuffer(ctx.FRAMEBUFFER, null);
+
+                gl = ctx;
+                glProg1 = p1;
+                glProg2 = p2;
+                glTex = tex;
+                glFbo = fbo;
+                glFboTex = fboTex;
+                glFboW = 0;
+                glFboH = 0;
+                glLoc1 = {
+                  uTex: ctx.getUniformLocation(p1, 'uTex'),
+                  uSrcSize: ctx.getUniformLocation(p1, 'uSrcSize'),
+                  uDstSize: ctx.getUniformLocation(p1, 'uDstSize'),
+                  uDeblock: ctx.getUniformLocation(p1, 'uDeblock'),
+                  uAntiRing: ctx.getUniformLocation(p1, 'uAntiRing'),
+                  uDownscale: ctx.getUniformLocation(p1, 'uDownscale'),
+                };
+                glLoc2 = {
+                  uTex: ctx.getUniformLocation(p2, 'uTex'),
+                  uDstSize: ctx.getUniformLocation(p2, 'uDstSize'),
+                  uEdgeTighten: ctx.getUniformLocation(p2, 'uEdgeTighten'),
+                  uFineSharp: ctx.getUniformLocation(p2, 'uFineSharp'),
+                  uMedClarity: ctx.getUniformLocation(p2, 'uMedClarity'),
+                  uPolish: ctx.getUniformLocation(p2, 'uPolish'),
+                };
+                renderCanvas.addEventListener('webglcontextlost', (e) => {
+                  e.preventDefault();
+                  gl = null;
+                  glProg1 = null;
+                  glProg2 = null;
+                  glTex = null;
+                  glFbo = null;
+                  glFboTex = null;
+                  glFboW = 0;
+                  glFboH = 0;
+                  glInitTried = false;
+                });
+                return true;
+              }
+            }
+          } catch {
+            gl = null;
+          }
+          try {
+            ctx2d = renderCanvas.getContext('2d', { alpha: false });
+            if (ctx2d) {
+              glUse2dFallback = true;
+              return true;
+            }
+          } catch {}
+          return false;
+        }
+        return glUse2dFallback && Boolean(ctx2d);
       };
 
       const computePipelineParams = () => {
         const natW = video.videoWidth || 0;
         const natH = video.videoHeight || 0;
         if (!natW || !natH || glBlockedByCors || document.pictureInPictureElement === video) {
-          return { active: false, outW: natW, outH: natH, sharpen: 0, deblock: 0, antiRing: 0.7, downscale: 0 };
+          return {
+            active: false,
+            outW: natW,
+            outH: natH,
+            deblock: 0,
+            edgeTighten: 0,
+            fineSharp: 0,
+            medClarity: 0,
+            polish: 0,
+            antiRing: 0.78,
+            downscale: 0,
+          };
         }
         const { outW, outH } = computeTargetDimensions(natW, natH, qualityPref);
         if (qualityPref === 'auto' && natH >= 1080) {
-          return { active: false, outW: natW, outH: natH, sharpen: 0, deblock: 0, antiRing: 0.7, downscale: 0 };
+          return {
+            active: false,
+            outW: natW,
+            outH: natH,
+            deblock: 0,
+            edgeTighten: 0,
+            fineSharp: 0,
+            medClarity: 0,
+            polish: 0,
+            antiRing: 0.78,
+            downscale: 0,
+          };
         }
         const ratio = outH / natH;
-        let sharpen = 0;
         let deblock = 0;
-        let antiRing = 0.7;
+        let edgeTighten = 0;
+        let fineSharp = 0;
+        let medClarity = 0;
+        let polish = 0;
+        let antiRing = 0.78;
         let downscale = 0;
+
         if (ratio < 0.88) {
           downscale = 1;
-        } else if (outH >= 1080) {
-          if (natH <= 480) {
-            sharpen = 0.74;
-            deblock = 0.28;
-            antiRing = 0.75;
+          if (qualityPref === '720p') {
+            fineSharp = 0.22;
+            medClarity = 0.1;
+          }
+        } else if (qualityPref === '1080p' || outH >= 1000) {
+          if (natH <= 540) {
+            deblock = 0.44;
+            edgeTighten = 1.32;
+            fineSharp = 0.86;
+            medClarity = 0.48;
+            polish = 0.08;
+            antiRing = 0.82;
           } else if (natH < 1000) {
-            sharpen = 0.56;
-            deblock = 0.14;
-            antiRing = 0.68;
+            deblock = 0.32;
+            edgeTighten = 1.15;
+            fineSharp = 0.76;
+            medClarity = 0.42;
+            polish = 0.06;
+            antiRing = 0.78;
           } else {
-            sharpen = 0.28;
-            deblock = 0.08;
-            antiRing = 0.8;
+            deblock = 0.22;
+            edgeTighten = 0.72;
+            fineSharp = 0.62;
+            medClarity = 0.34;
+            polish = 0.05;
+            antiRing = 0.84;
           }
         } else if (outH >= 720) {
           if (natH < 700) {
-            sharpen = 0.44;
-            deblock = 0.18;
-            antiRing = 0.7;
+            deblock = 0.22;
+            edgeTighten = 0.48;
+            fineSharp = 0.36;
+            medClarity = 0.18;
+            polish = 0.02;
           } else {
-            sharpen = 0.16;
-            deblock = 0.04;
-            antiRing = 0.78;
+            deblock = 0.12;
+            edgeTighten = 0.22;
+            fineSharp = 0.22;
+            medClarity = 0.12;
+            polish = 0;
           }
         } else if (natH < outH) {
-          sharpen = 0.24;
-          deblock = 0.1;
+          deblock = 0.16;
+          edgeTighten = 0.25;
+          fineSharp = 0.2;
+          medClarity = 0.08;
         }
-        return { active: true, outW, outH, sharpen, deblock, antiRing, downscale };
+        return { active: true, outW, outH, deblock, edgeTighten, fineSharp, medClarity, polish, antiRing, downscale };
       };
 
       const drawProcessedVideoFrame = () => {
@@ -2196,20 +2440,56 @@ export function renderDirectVideoHtml(
           renderCanvas.height = outH;
         }
         try {
+          if (glUse2dFallback && ctx2d) {
+            ctx2d.imageSmoothingEnabled = true;
+            ctx2d.imageSmoothingQuality = lastPipelineParams.downscale ? 'low' : 'high';
+            ctx2d.filter = qualityPref === '1080p' ? 'contrast(1.06) saturate(1.05)' : 'none';
+            ctx2d.drawImage(video, 0, 0, outW, outH);
+            lastDrawnTime = video.currentTime || 0;
+            return true;
+          }
+          if (!ensureWebGlFbo(outW, outH)) {
+            if (glUse2dFallback && ctx2d) {
+              ctx2d.imageSmoothingEnabled = true;
+              ctx2d.imageSmoothingQuality = lastPipelineParams.downscale ? 'low' : 'high';
+              ctx2d.drawImage(video, 0, 0, outW, outH);
+              lastDrawnTime = video.currentTime || 0;
+              return true;
+            }
+            return false;
+          }
+
+          // Pass 1: Edge-Protected Bilateral Deblock + Catmull-Rom Bicubic -> FBO
+          gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo);
           gl.viewport(0, 0, outW, outH);
-          gl.useProgram(glProg);
+          gl.useProgram(glProg1);
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, glTex);
-          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
-          gl.uniform1i(glLoc.uTex, 0);
-          gl.uniform2f(glLoc.uSrcSize, natW, natH);
-          gl.uniform2f(glLoc.uDstSize, outW, outH);
-          gl.uniform1f(glLoc.uSharpen, lastPipelineParams.sharpen);
-          gl.uniform1f(glLoc.uDeblock, lastPipelineParams.deblock);
-          gl.uniform1f(glLoc.uAntiRing, lastPipelineParams.antiRing);
-          gl.uniform1f(glLoc.uDownscale, lastPipelineParams.downscale);
+          gl.uniform1i(glLoc1.uTex, 0);
+          gl.uniform2f(glLoc1.uSrcSize, natW, natH);
+          gl.uniform2f(glLoc1.uDstSize, outW, outH);
+          gl.uniform1f(glLoc1.uDeblock, lastPipelineParams.deblock);
+          gl.uniform1f(glLoc1.uAntiRing, lastPipelineParams.antiRing);
+          gl.uniform1f(glLoc1.uDownscale, lastPipelineParams.downscale);
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+          // Pass 2: Sobel Edge Tightening + Dual-Band RCAS/Clarity + Luma-Preserving Polish -> Canvas
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.viewport(0, 0, outW, outH);
+          gl.useProgram(glProg2);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, glFboTex);
+          gl.uniform1i(glLoc2.uTex, 0);
+          gl.uniform2f(glLoc2.uDstSize, outW, outH);
+          gl.uniform1f(glLoc2.uEdgeTighten, lastPipelineParams.edgeTighten);
+          gl.uniform1f(glLoc2.uFineSharp, lastPipelineParams.fineSharp);
+          gl.uniform1f(glLoc2.uMedClarity, lastPipelineParams.medClarity);
+          gl.uniform1f(glLoc2.uPolish, lastPipelineParams.polish);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+          lastDrawnTime = video.currentTime || 0;
           return true;
         } catch (err) {
           if (err && (err.name === 'SecurityError' || String(err).includes('tainted'))) {
@@ -2223,14 +2503,12 @@ export function renderDirectVideoHtml(
       const stopCanvasLoop = () => {
         glLoopActive = false;
         if (glScheduleHandle) {
-          try {
-            if (glScheduleIsRvfc && typeof video.cancelVideoFrameCallback === 'function') {
-              video.cancelVideoFrameCallback(glScheduleHandle);
-            } else {
-              cancelAnimationFrame(glScheduleHandle);
-            }
-          } catch {}
+          try { cancelAnimationFrame(glScheduleHandle); } catch {}
           glScheduleHandle = 0;
+        }
+        if (glRvfcHandle && typeof video.cancelVideoFrameCallback === 'function') {
+          try { video.cancelVideoFrameCallback(glRvfcHandle); } catch {}
+          glRvfcHandle = 0;
         }
       };
 
@@ -2241,27 +2519,28 @@ export function renderDirectVideoHtml(
         renderActiveSubtitleCues();
       };
 
+      const armRvfcProbe = () => {
+        if (!glLoopActive || typeof video.requestVideoFrameCallback !== 'function') return;
+        glRvfcHandle = video.requestVideoFrameCallback(() => {
+          hasNewRvfcFrame = true;
+          if (glLoopActive) armRvfcProbe();
+        });
+      };
+
       const scheduleNextFrame = () => {
         if (!glLoopActive || !lastPipelineParams.active || document.hidden || video.paused || video.ended) {
-          glLoopActive = false;
-          glScheduleHandle = 0;
+          stopCanvasLoop();
           return;
         }
-        if (typeof video.requestVideoFrameCallback === 'function') {
-          glScheduleIsRvfc = true;
-          glScheduleHandle = video.requestVideoFrameCallback(() => {
-            if (!glLoopActive) return;
+        glScheduleHandle = requestAnimationFrame(() => {
+          if (!glLoopActive) return;
+          const ct = video.currentTime || 0;
+          if (hasNewRvfcFrame || Math.abs(ct - lastDrawnTime) > 0.004) {
+            hasNewRvfcFrame = false;
             drawProcessedVideoFrame();
-            scheduleNextFrame();
-          });
-        } else {
-          glScheduleIsRvfc = false;
-          glScheduleHandle = requestAnimationFrame(() => {
-            if (!glLoopActive) return;
-            drawProcessedVideoFrame();
-            scheduleNextFrame();
-          });
-        }
+          }
+          scheduleNextFrame();
+        });
       };
 
       const configureQualityEngine = () => {
@@ -2283,10 +2562,12 @@ export function renderDirectVideoHtml(
           renderActiveSubtitleCues();
           if (!video.paused && !video.ended && !document.hidden && !glLoopActive) {
             glLoopActive = true;
+            hasNewRvfcFrame = true;
+            armRvfcProbe();
             scheduleNextFrame();
           }
         } else if (glBlockedByCors) {
-          const boostContrast = qualityPref === '1080p' ? 'contrast(1.05) saturate(1.04)' : '';
+          const boostContrast = qualityPref === '1080p' ? 'contrast(1.07) saturate(1.05)' : '';
           video.style.filter = boostContrast;
           renderCanvas.classList.remove('active');
           renderActiveSubtitleCues();
@@ -2300,7 +2581,9 @@ export function renderDirectVideoHtml(
           h: Number(lvl && lvl.height) || 0,
           bw: Number(lvl && lvl.bitrate) || 0,
         }));
+        const hasHeights = entries.some((e) => e.h > 0);
         if (pref === 'auto') {
+          if (!hasHeights) return { targetIdx: -1, capIdx: -1 };
           const under1080 = entries.filter((e) => e.h > 0 && e.h <= 1080);
           under1080.sort((a, b) => b.h - a.h || b.bw - a.bw);
           const capIdx = under1080.length > 0 && under1080.length < entries.length ? under1080[0].idx : -1;
@@ -2312,6 +2595,21 @@ export function renderDirectVideoHtml(
           return { targetIdx: minIdx, capIdx: minIdx };
         }
         const targetH = parseInt(pref, 10) || 1080;
+        if (!hasHeights) {
+          const byBw = entries.slice().sort((a, b) => b.bw - a.bw);
+          if (byBw.length === 1) return { targetIdx: byBw[0].idx, capIdx: byBw[0].idx };
+          if (targetH >= 1080) return { targetIdx: byBw[0].idx, capIdx: byBw[0].idx };
+          if (targetH >= 720) {
+            const pick = byBw[Math.min(byBw.length - 1, Math.floor(byBw.length * 0.35))];
+            return { targetIdx: pick.idx, capIdx: pick.idx };
+          }
+          if (targetH >= 480) {
+            const pick = byBw[Math.min(byBw.length - 1, Math.floor(byBw.length * 0.65))];
+            return { targetIdx: pick.idx, capIdx: pick.idx };
+          }
+          const lowPick = byBw[byBw.length - 1];
+          return { targetIdx: lowPick.idx, capIdx: lowPick.idx };
+        }
         const atOrBelow = entries.filter((e) => e.h > 0 && e.h <= targetH);
         atOrBelow.sort((a, b) => b.h - a.h || b.bw - a.bw);
         if (atOrBelow.length > 0) {
@@ -3126,6 +3424,7 @@ export function renderDirectVideoHtml(
         const trim = getEffectiveTrimStart();
         if (elapsed >= 12000 && (trim === 0 || (video.currentTime || 0) >= trim - 0.5)) {
           trimRevealDone = true;
+          drawProcessedVideoFrame();
           syncMediaSurfaceOpacity('1');
           return;
         }
