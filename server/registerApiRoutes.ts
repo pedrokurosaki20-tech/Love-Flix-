@@ -664,12 +664,14 @@ export function registerApiRoutes(app: Express): void {
     }
 
     const meta = parsePlayerMetaFromQuery(req.query);
+    const rawChannel = Number(req.query.channel);
+    const channel: 2 | 3 = rawChannel === 3 ? 3 : 2;
 
     res
       .status(200)
       .setHeader('Content-Type', 'text/html; charset=utf-8')
       .setHeader('Cache-Control', 'no-store')
-      .send(renderDirectVideoHtml(rawSrc, validatedSubs, null, meta));
+      .send(renderDirectVideoHtml(rawSrc, validatedSubs, null, meta, { channel }));
   });
 
   app.options('/api/supercdn/hls-warm-batch', (_req: Request, res: Response) => {

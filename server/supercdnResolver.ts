@@ -662,7 +662,8 @@ export async function resolveSuperCdnChannel(params: {
             safeDirectUrl,
             cached.subtitleTracks || [],
             null,
-            meta
+            meta,
+            { channel: 1 }
           ),
         };
       }
@@ -679,7 +680,8 @@ export async function resolveSuperCdnChannel(params: {
             proxiedMasterPath,
             cached.subtitleTracks || [],
             null,
-            meta
+            meta,
+            { channel: 1 }
           ),
         };
       }
@@ -825,7 +827,7 @@ export async function resolveSuperCdnChannel(params: {
         kind: 'html',
         available: true,
         resolvedChannel: 1,
-        html: renderDirectVideoHtml(proxiedDirectUrl, captionTracks, null, meta),
+        html: renderDirectVideoHtml(proxiedDirectUrl, captionTracks, null, meta, { channel: 1 }),
         directMediaUrl: resolvedStreamUrl,
         subtitleTracks: captionTracks,
         expiresAt: Date.now() + SUPERCDN_CACHE_TTL_MS,
@@ -1008,7 +1010,8 @@ export async function resolveSuperCdnChannel(params: {
                         proxiedMasterPath,
                         subtitleTracks,
                         null,
-                        meta
+                        meta,
+                        { channel: 1 }
                       );
                       const entry: SuperCdnResolvedEntry = {
                         kind: 'html',

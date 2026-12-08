@@ -1503,6 +1503,7 @@ export const SessaoFlixPage: React.FC = () => {
       const nativeParams = new URLSearchParams({
         src: nativeCapturedStream.streamUrl,
         kind: nativeCapturedStream.streamKind,
+        channel: String(currentChannel),
         audioPref: preferredAudio,
         subPref: preferredSubtitles,
         qualityPref: roomInitialQuality,

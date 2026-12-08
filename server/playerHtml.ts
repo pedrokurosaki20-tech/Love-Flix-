@@ -1,4 +1,10 @@
 import type { SubtitleTrackItem } from './hlsEngine.js';
+import type { PlayerHtmlOptions, VideoChannelId } from './videoQuality/types.js';
+import { buildVideoQualitySettingsScript } from './videoQuality/VideoQualitySettings.js';
+import { buildVideoPerformanceMonitorScript } from './videoQuality/VideoPerformanceMonitor.js';
+import { buildVideoUpscalerScript } from './videoQuality/VideoUpscaler.js';
+import { buildVideoEnhancementEngineScript } from './videoQuality/VideoEnhancementEngine.js';
+import { buildVideoQualityManagerScript } from './videoQuality/VideoQualityManager.js';
 
 export interface PlayerMediaMeta {
   title?: string;
@@ -118,12 +124,25 @@ export function renderDirectVideoHtml(
   streamUrl: string,
   captionTracks: SubtitleTrackItem[] = [],
   posterUrl?: string | null,
-  meta?: PlayerMediaMeta | null
+  meta?: PlayerMediaMeta | null,
+  options?: PlayerHtmlOptions
 ): string {
   const safeStream = safeJsonForInlineScript(streamUrl);
   const safeTracks = safeJsonForInlineScript(captionTracks);
   const safePoster = posterUrl ? safeJsonForInlineScript(posterUrl) : 'null';
   const safeMeta = safeJsonForInlineScript(meta || {});
+  const channelId: VideoChannelId =
+    options?.channel === 2 ? 2 : options?.channel === 3 ? 3 : 1;
+  const qualityEcosystemEnabled = channelId === 1 || channelId === 2;
+  const qualityEcosystemScripts = qualityEcosystemEnabled
+    ? [
+        buildVideoQualitySettingsScript(channelId),
+        buildVideoPerformanceMonitorScript(),
+        buildVideoUpscalerScript(),
+        buildVideoEnhancementEngineScript(),
+        buildVideoQualityManagerScript(),
+      ].join('\n')
+    : '';
 
   return `<!doctype html>
 <html lang="pt-BR">
@@ -885,7 +904,176 @@ export function renderDirectVideoHtml(
       padding: 8px 12px 6px;
       font-size: 11px;
       font-weight: 600;
-      color: rgba(255, 255, 255, 0.52);
+      color: rgba(255, 255, 255, 0.56);
+      line-height: 1.38;
+    }
+    .pill-native {
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid rgba(52, 211, 153, 0.42);
+      background: rgba(16, 185, 129, 0.16);
+      color: #6EE7B7;
+      font-size: 9.5px;
+      font-weight: 800;
+      line-height: 1.25;
+      flex-shrink: 0;
+    }
+    .pill-upscale {
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid rgba(255, 75, 90, 0.48);
+      background: rgba(229, 9, 20, 0.22);
+      color: #FCA5A5;
+      font-size: 9.5px;
+      font-weight: 800;
+      line-height: 1.25;
+      flex-shrink: 0;
+    }
+    .pill-muted {
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.06);
+      color: rgba(255, 255, 255, 0.5);
+      font-size: 9.5px;
+      font-weight: 700;
+      line-height: 1.25;
+      flex-shrink: 0;
+    }
+    .toggle-row {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      background: rgba(255, 255, 255, 0.03);
+      color: #ffffff;
+      font-family: inherit;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    .toggle-row:hover {
+      background: rgba(255, 255, 255, 0.07);
+    }
+    .toggle-text {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+    }
+    .toggle-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #ffffff;
+    }
+    .toggle-sub {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.56);
+    }
+    .switch-track {
+      width: 38px;
+      height: 21px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.2);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      position: relative;
+      flex-shrink: 0;
+      transition: background 0.16s ease, border-color 0.16s ease;
+    }
+    .switch-track.on {
+      background: #E50914;
+      border-color: rgba(255, 80, 95, 0.7);
+      box-shadow: 0 0 12px rgba(229, 9, 20, 0.45);
+    }
+    .switch-thumb {
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 15px;
+      height: 15px;
+      border-radius: 50%;
+      background: #ffffff;
+      transition: transform 0.16s ease;
+    }
+    .switch-track.on .switch-thumb {
+      transform: translateX(17px);
+    }
+    .slider-card {
+      padding: 9px 11px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, 0.03);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .slider-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #ffffff;
+    }
+    .slider-val {
+      font-size: 11.5px;
+      font-weight: 800;
+      color: #FF4D5E;
+      font-variant-numeric: tabular-nums;
+    }
+    .sharp-range {
+      width: 100%;
+      height: 5px;
+      accent-color: #E50914;
+      cursor: pointer;
+    }
+    .mode-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      padding: 4px 2px 2px;
+    }
+    .mode-btn {
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.04);
+      color: rgba(255, 255, 255, 0.8);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+      text-align: left;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .mode-btn.selected {
+      background: linear-gradient(90deg, rgba(229, 9, 20, 0.28) 0%, rgba(100, 10, 16, 0.18) 100%);
+      border-color: rgba(229, 9, 20, 0.65);
+      color: #ffffff;
+    }
+    .mode-btn-sub {
+      font-size: 10px;
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.56);
+    }
+    .status-banner {
+      margin: 4px 2px 2px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.38;
+      color: rgba(255, 255, 255, 0.78);
     }
 
     /* Info card */
@@ -1077,6 +1265,8 @@ export function renderDirectVideoHtml(
       const tracks = ${safeTracks};
       const poster = ${safePoster};
       const initialMeta = ${safeMeta};
+      const CHANNEL_ID = ${channelId};
+      const QUALITY_ECOSYSTEM_ENABLED = ${qualityEcosystemEnabled};
 
       const stage = document.getElementById('stage');
       const video = document.getElementById('v');
@@ -1489,7 +1679,8 @@ export function renderDirectVideoHtml(
 
       const normalizeQualityPref = (raw) => {
         const v = String(raw || '').trim().toLowerCase();
-        if (v === '1080p' || v === '720p' || v === '480p' || v === '360p' || v === 'saver') return v;
+        if (v === 'saver' || v === 'low' || v === '240p') return '360p';
+        if (v === '1080p' || v === '720p' || v === '480p' || v === '360p' || v === 'original') return v;
         return 'auto';
       };
 
@@ -1893,822 +2084,89 @@ export function renderDirectVideoHtml(
       const bumpControls = () => setControlsVisible(true, true);
 
       // =========================================================================
-      // REAL-TIME QUALITY ENGINE (1080p Max GPU Super-Resolution + Tier Scaling)
+      // MODULAR VIDEO QUALITY & ENHANCEMENT ECOSYSTEM (CHANNELS 1 & 2 ONLY)
       // =========================================================================
-      const QUALITY_TIERS = [
-        { id: 'auto', label: 'Automática', recommended: true, maxW: 1920, maxH: 1080 },
-        { id: '1080p', label: '1080p', hdBadge: true, maxW: 1920, maxH: 1080 },
-        { id: '720p', label: '720p', hdBadge: true, maxW: 1280, maxH: 720 },
-        { id: '480p', label: '480p', maxW: 854, maxH: 480 },
-        { id: '360p', label: '360p', maxW: 640, maxH: 360 },
-        { id: 'saver', label: 'Qualidade Baixa', leafBadge: true, maxW: 426, maxH: 240 },
-      ];
-
-      const getTierBox = (pref) => {
-        const found = QUALITY_TIERS.find((t) => t.id === pref);
-        return found || QUALITY_TIERS[0];
-      };
-
-      const computeTargetDimensions = (natW, natH, pref) => {
-        if (!natW || !natH) return { outW: 0, outH: 0 };
-        const box = getTierBox(pref);
-        let capW = box.maxW;
-        let capH = box.maxH;
-        if (pref === 'auto') {
-          const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-          const viewH = Math.round((window.innerHeight || 720) * dpr);
-          const autoTargetH = Math.min(1080, Math.max(natH, Math.min(900, Math.max(720, viewH))));
-          capH = autoTargetH;
-          capW = Math.min(1920, Math.round((autoTargetH * 16) / 9));
-        }
-        const scale = Math.min(capW / natW, capH / natH);
-        const outW = Math.max(2, Math.round((natW * scale) / 2) * 2);
-        const outH = Math.max(2, Math.round((natH * scale) / 2) * 2);
-        return { outW: Math.min(1920, outW), outH: Math.min(1080, outH) };
-      };
-
-      let gl = null;
-      let glVao = null;
-      let glProg1 = null;
-      let glProg2 = null;
-      let glTex = null;
-      let glFbo = null;
-      let glFboTex = null;
-      let glFboW = 0;
-      let glFboH = 0;
-      let glLoc1 = null;
-      let glLoc2 = null;
-      let glInitTried = false;
-      let glBlockedByCors = false;
-      let glUse2dFallback = false;
-      let ctx2d = null;
-      let glLoopActive = false;
-      let glScheduleHandle = 0;
-      let glRvfcHandle = 0;
-      let hasNewRvfcFrame = false;
-      let lastDrawnTime = -1;
+${qualityEcosystemScripts}
       let lastEffectiveOutH = 0;
-      let lastPipelineParams = {
-        active: false,
-        outW: 0,
-        outH: 0,
-        deblock: 0,
-        srcSharpen: 0,
-        edgeTighten: 0,
-        fineSharp: 0,
-        medClarity: 0,
-        polish: 0,
-        antiRing: 0.62,
-        downscale: 0,
-      };
+      let qualityManager = null;
 
-      const VS_FLIP_SRC = [
-        '#version 300 es',
-        'in vec2 aPos;',
-        'out vec2 vUv;',
-        'void main() {',
-        '  vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);',
-        '  gl_Position = vec4(aPos, 0.0, 1.0);',
-        '}',
-      ].join('\\n');
-
-      const VS_PASS_SRC = [
-        '#version 300 es',
-        'in vec2 aPos;',
-        'out vec2 vUv;',
-        'void main() {',
-        '  vUv = aPos * 0.5 + 0.5;',
-        '  gl_Position = vec4(aPos, 0.0, 1.0);',
-        '}',
-      ].join('\\n');
-
-      const FS_PASS1_SRC = [
-        '#version 300 es',
-        'precision highp float;',
-        'uniform sampler2D uTex;',
-        'uniform vec2 uSrcSize;',
-        'uniform vec2 uDstSize;',
-        'uniform float uDeblock;',
-        'uniform float uSrcSharpen;',
-        'uniform float uAntiRing;',
-        'uniform float uDownscale;',
-        'in vec2 vUv;',
-        'out vec4 fragColor;',
-        'float getLuma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }',
-        'vec3 sampleCatmullRom(vec2 uv, vec2 texSize, vec2 invSize) {',
-        '  vec2 pos = uv * texSize;',
-        '  vec2 tc = floor(pos - 0.5) + 0.5;',
-        '  vec2 f = pos - tc;',
-        '  vec2 f2 = f * f;',
-        '  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));',
-        '  vec2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);',
-        '  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));',
-        '  vec2 w3 = f2 * (-0.5 + 0.5 * f);',
-        '  vec2 w12 = w1 + w2;',
-        '  vec2 offset12 = w2 / max(w12, vec2(1e-5));',
-        '  vec2 uv0 = (tc - 1.0) * invSize;',
-        '  vec2 uv12 = (tc + offset12) * invSize;',
-        '  vec2 uv3 = (tc + 2.0) * invSize;',
-        '  vec3 r0 = texture(uTex, vec2(uv0.x, uv0.y)).rgb * (w0.x * w0.y)',
-        '          + texture(uTex, vec2(uv12.x, uv0.y)).rgb * (w12.x * w0.y)',
-        '          + texture(uTex, vec2(uv3.x, uv0.y)).rgb * (w3.x * w0.y);',
-        '  vec3 r1 = texture(uTex, vec2(uv0.x, uv12.y)).rgb * (w0.x * w12.y)',
-        '          + texture(uTex, vec2(uv12.x, uv12.y)).rgb * (w12.x * w12.y)',
-        '          + texture(uTex, vec2(uv3.x, uv12.y)).rgb * (w3.x * w12.y);',
-        '  vec3 r2 = texture(uTex, vec2(uv0.x, uv3.y)).rgb * (w0.x * w3.y)',
-        '          + texture(uTex, vec2(uv12.x, uv3.y)).rgb * (w12.x * w3.y)',
-        '          + texture(uTex, vec2(uv3.x, uv3.y)).rgb * (w3.x * w3.y);',
-        '  vec3 bicubic = r0 + r1 + r2;',
-        '  if (uAntiRing > 0.01) {',
-        '    vec3 n00 = texture(uTex, tc * invSize).rgb;',
-        '    vec3 n10 = texture(uTex, (tc + vec2(1.0, 0.0)) * invSize).rgb;',
-        '    vec3 n01 = texture(uTex, (tc + vec2(0.0, 1.0)) * invSize).rgb;',
-        '    vec3 n11 = texture(uTex, (tc + vec2(1.0, 1.0)) * invSize).rgb;',
-        '    vec3 mn = min(min(n00, n10), min(n01, n11));',
-        '    vec3 mx = max(max(n00, n10), max(n01, n11));',
-        '    bicubic = mix(bicubic, clamp(bicubic, mn, mx), uAntiRing);',
-        '  }',
-        '  return clamp(bicubic, 0.0, 1.0);',
-        '}',
-        'void main() {',
-        '  vec2 invSrc = 1.0 / max(uSrcSize, vec2(1.0));',
-        '  if (uDownscale >= 0.5) {',
-        '    vec2 span = clamp((uSrcSize / max(uDstSize, vec2(1.0))) * 0.45, 0.5, 2.8) * invSrc;',
-        '    vec3 c = texture(uTex, vUv).rgb * 0.25;',
-        '    c += texture(uTex, vUv + vec2(-span.x, 0.0)).rgb * 0.125;',
-        '    c += texture(uTex, vUv + vec2(span.x, 0.0)).rgb * 0.125;',
-        '    c += texture(uTex, vUv + vec2(0.0, -span.y)).rgb * 0.125;',
-        '    c += texture(uTex, vUv + vec2(0.0, span.y)).rgb * 0.125;',
-        '    c += texture(uTex, vUv + vec2(-span.x, -span.y)).rgb * 0.0625;',
-        '    c += texture(uTex, vUv + vec2(span.x, -span.y)).rgb * 0.0625;',
-        '    c += texture(uTex, vUv + vec2(-span.x, span.y)).rgb * 0.0625;',
-        '    c += texture(uTex, vUv + vec2(span.x, span.y)).rgb * 0.0625;',
-        '    fragColor = vec4(clamp(c, 0.0, 1.0), 1.0);',
-        '    return;',
-        '  }',
-        '  vec3 color = sampleCatmullRom(vUv, uSrcSize, invSrc);',
-        '  if (uDeblock > 0.01 || uSrcSharpen > 0.01) {',
-        '    vec3 sN = texture(uTex, vUv + vec2(0.0, -invSrc.y)).rgb;',
-        '    vec3 sS = texture(uTex, vUv + vec2(0.0, invSrc.y)).rgb;',
-        '    vec3 sW = texture(uTex, vUv + vec2(-invSrc.x, 0.0)).rgb;',
-        '    vec3 sE = texture(uTex, vUv + vec2(invSrc.x, 0.0)).rgb;',
-        '    float lC = getLuma(color);',
-        '    float lN = getLuma(sN);',
-        '    float lS = getLuma(sS);',
-        '    float lW = getLuma(sW);',
-        '    float lE = getLuma(sE);',
-        '    if (uDeblock > 0.01) {',
-        '      float gLen = length(vec2(lE - lW, lS - lN));',
-        '      float flatness = 1.0 - smoothstep(0.008, 0.036, gLen);',
-        '      if (flatness > 0.01) {',
-        '        vec3 dN = sN - color;',
-        '        vec3 dS = sS - color;',
-        '        vec3 dW = sW - color;',
-        '        vec3 dE = sE - color;',
-        '        float wN = exp(-dot(dN, dN) * 1400.0);',
-        '        float wS = exp(-dot(dS, dS) * 1400.0);',
-        '        float wW = exp(-dot(dW, dW) * 1400.0);',
-        '        float wE = exp(-dot(dE, dE) * 1400.0);',
-        '        float wSum = 1.0 + wN + wS + wW + wE;',
-        '        vec3 bilat = (color + sN * wN + sS * wS + sW * wW + sE * wE) / wSum;',
-        '        color = mix(color, bilat, uDeblock * flatness);',
-        '        lC = getLuma(color);',
-        '      }',
-        '    }',
-        '    if (uSrcSharpen > 0.01) {',
-        '      float lNW = getLuma(texture(uTex, vUv + vec2(-invSrc.x, -invSrc.y)).rgb);',
-        '      float lNE = getLuma(texture(uTex, vUv + vec2(invSrc.x, -invSrc.y)).rgb);',
-        '      float lSW = getLuma(texture(uTex, vUv + vec2(-invSrc.x, invSrc.y)).rgb);',
-        '      float lSE = getLuma(texture(uTex, vUv + vec2(invSrc.x, invSrc.y)).rgb);',
-        '      float srcAvg = ((lN + lS + lW + lE) * 2.0 + (lNW + lNE + lSW + lSE)) / 12.0;',
-        '      float diff = lC - srcAvg;',
-        '      float detailGate = smoothstep(0.002, 0.022, abs(diff));',
-        '      float lMin = min(lC, min(min(min(lN, lS), min(lW, lE)), min(min(lNW, lNE), min(lSW, lSE))));',
-        '      float lMax = max(lC, max(max(max(lN, lS), max(lW, lE)), max(max(lNW, lNE), max(lSW, lSE))));',
-        '      float pad = 0.08 * uSrcSharpen;',
-        '      float targetL = clamp(lC + diff * (1.35 * uSrcSharpen * detailGate), max(0.0, lMin - pad), min(1.0, lMax + pad));',
-        '      float delta = targetL - lC;',
-        '      vec3 addC = clamp(color + vec3(delta), 0.0, 1.0);',
-        '      float sc = clamp(targetL / max(lC, 0.02), 0.60, 1.50);',
-        '      color = mix(addC, clamp(color * sc, 0.0, 1.0), smoothstep(0.03, 0.12, lC));',
-        '    }',
-        '  }',
-        '  fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);',
-        '}',
-      ].join('\\n');
-
-      const FS_PASS2_SRC = [
-        '#version 300 es',
-        'precision highp float;',
-        'uniform sampler2D uTex;',
-        'uniform vec2 uSrcSize;',
-        'uniform vec2 uDstSize;',
-        'uniform float uEdgeTighten;',
-        'uniform float uFineSharp;',
-        'uniform float uMedClarity;',
-        'uniform float uPolish;',
-        'in vec2 vUv;',
-        'out vec4 fragColor;',
-        'float getLuma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }',
-        'vec2 tightenStep(vec2 uv, vec2 stepBase, vec2 srcPx, float strength) {',
-        '  float lC0 = getLuma(texture(uTex, uv).rgb);',
-        '  float lN0 = getLuma(texture(uTex, uv + vec2(0.0, -srcPx.y)).rgb);',
-        '  float lS0 = getLuma(texture(uTex, uv + vec2(0.0, srcPx.y)).rgb);',
-        '  float lW0 = getLuma(texture(uTex, uv + vec2(-srcPx.x, 0.0)).rgb);',
-        '  float lE0 = getLuma(texture(uTex, uv + vec2(srcPx.x, 0.0)).rgb);',
-        '  float lNW0 = getLuma(texture(uTex, uv + vec2(-srcPx.x, -srcPx.y)).rgb);',
-        '  float lNE0 = getLuma(texture(uTex, uv + vec2(srcPx.x, -srcPx.y)).rgb);',
-        '  float lSW0 = getLuma(texture(uTex, uv + vec2(-srcPx.x, srcPx.y)).rgb);',
-        '  float lSE0 = getLuma(texture(uTex, uv + vec2(srcPx.x, srcPx.y)).rgb);',
-        '  float gx = (lNE0 + 2.0 * lE0 + lSE0) - (lNW0 + 2.0 * lW0 + lSW0);',
-        '  float gy = (lSW0 + 2.0 * lS0 + lSE0) - (lNW0 + 2.0 * lN0 + lNE0);',
-        '  float gMag = length(vec2(gx, gy));',
-        '  float gLen = gMag * 0.25;',
-        '  if (gLen <= 0.008) return uv;',
-        '  vec2 gradDir = vec2(gx, gy) / max(gMag, 1e-4);',
-        '  vec2 probe = gradDir * srcPx;',
-        '  float lPlus = getLuma(texture(uTex, uv + probe).rgb);',
-        '  float lMinus = getLuma(texture(uTex, uv - probe).rgb);',
-        '  if ((lPlus - lC0) * (lC0 - lMinus) <= 0.0) return uv;',
-        '  float d2 = (lPlus + lMinus) - 2.0 * lC0;',
-        '  float mono = clamp(abs(lPlus - lMinus) / (abs(lPlus - lMinus) + abs(d2) + 0.015), 0.0, 1.0);',
-        '  float edgeMask = smoothstep(0.008, 0.065, gLen);',
-        '  float shift = clamp(d2 * 14.0, -1.0, 1.0) * mono * edgeMask * strength;',
-        '  return clamp(uv - gradDir * stepBase * shift, vec2(0.0), vec2(1.0));',
-        '}',
-        'void main() {',
-        '  vec2 px = 1.0 / max(uDstSize, vec2(1.0));',
-        '  float scaleFactor = clamp(uDstSize.y / max(uSrcSize.y, 1.0), 1.0, 2.5);',
-        '  vec2 srcPx = px * mix(1.0, scaleFactor, 0.82);',
-        '  vec3 baseColor = texture(uTex, vUv).rgb;',
-        '  if (uEdgeTighten <= 0.005 && uFineSharp <= 0.005 && uMedClarity <= 0.005 && uPolish <= 0.005) {',
-        '    fragColor = vec4(baseColor, 1.0);',
-        '    return;',
-        '  }',
-        '  vec2 sampleUv = vUv;',
-        '  if (uEdgeTighten > 0.01) {',
-        '    sampleUv = tightenStep(sampleUv, srcPx * 0.72, srcPx, uEdgeTighten);',
-        '    sampleUv = tightenStep(sampleUv, srcPx * 0.52, srcPx * 0.65, uEdgeTighten * 0.82);',
-        '  }',
-        '  vec3 color = texture(uTex, sampleUv).rgb;',
-        '  float lC = getLuma(color);',
-        '  vec2 rFine = px * mix(1.0, scaleFactor, 0.58);',
-        '  float lN = getLuma(texture(uTex, sampleUv + vec2(0.0, -rFine.y)).rgb);',
-        '  float lS = getLuma(texture(uTex, sampleUv + vec2(0.0, rFine.y)).rgb);',
-        '  float lW = getLuma(texture(uTex, sampleUv + vec2(-rFine.x, 0.0)).rgb);',
-        '  float lE = getLuma(texture(uTex, sampleUv + vec2(rFine.x, 0.0)).rgb);',
-        '  float lNW = getLuma(texture(uTex, sampleUv + vec2(-rFine.x, -rFine.y)).rgb);',
-        '  float lNE = getLuma(texture(uTex, sampleUv + vec2(rFine.x, -rFine.y)).rgb);',
-        '  float lSW = getLuma(texture(uTex, sampleUv + vec2(-rFine.x, rFine.y)).rgb);',
-        '  float lSE = getLuma(texture(uTex, sampleUv + vec2(rFine.x, rFine.y)).rgb);',
-        '  float minL = min(lC, min(min(min(lN, lS), min(lW, lE)), min(min(lNW, lNE), min(lSW, lSE))));',
-        '  float maxL = max(lC, max(max(max(lN, lS), max(lW, lE)), max(max(lNW, lNE), max(lSW, lSE))));',
-        '  float headroom = clamp(min(lC, 1.0 - lC) * 4.5, 0.25, 1.0);',
-        '  float lumaDelta = 0.0;',
-        '  if (uFineSharp > 0.01) {',
-        '    float fineAvg = ((lN + lS + lW + lE) * 2.0 + (lNW + lNE + lSW + lSE)) / 12.0;',
-        '    float rawFine = lC - fineAvg;',
-        '    float fineMask = smoothstep(0.002, 0.018, abs(rawFine));',
-        '    float fineBoost = rawFine * (1.18 * uFineSharp * fineMask * headroom);',
-        '    float finePad = 0.095 * uFineSharp;',
-        '    float fineTarget = clamp(lC + fineBoost, max(0.0, minL - finePad), min(1.0, maxL + finePad));',
-        '    lumaDelta += (fineTarget - lC);',
-        '  }',
-        '  if (uMedClarity > 0.01) {',
-        '    vec2 m = px * clamp(scaleFactor * 1.55, 2.0, 4.2);',
-        '    float lMC1 = getLuma(texture(uTex, sampleUv + vec2(-m.x, 0.0)).rgb);',
-        '    float lMC2 = getLuma(texture(uTex, sampleUv + vec2(m.x, 0.0)).rgb);',
-        '    float lMC3 = getLuma(texture(uTex, sampleUv + vec2(0.0, -m.y)).rgb);',
-        '    float lMC4 = getLuma(texture(uTex, sampleUv + vec2(0.0, m.y)).rgb);',
-        '    float lMD1 = getLuma(texture(uTex, sampleUv + vec2(-m.x, -m.y) * 0.72).rgb);',
-        '    float lMD2 = getLuma(texture(uTex, sampleUv + vec2(m.x, -m.y) * 0.72).rgb);',
-        '    float lMD3 = getLuma(texture(uTex, sampleUv + vec2(-m.x, m.y) * 0.72).rgb);',
-        '    float lMD4 = getLuma(texture(uTex, sampleUv + vec2(m.x, m.y) * 0.72).rgb);',
-        '    float medAvg = (lMC1 + lMC2 + lMC3 + lMC4 + lMD1 + lMD2 + lMD3 + lMD4) * 0.125;',
-        '    float rawMed = lC - medAvg;',
-        '    float medMask = smoothstep(0.0025, 0.024, abs(rawMed)) * headroom;',
-        '    lumaDelta += clamp(rawMed * uMedClarity * medMask, -0.16, 0.16);',
-        '  }',
-        '  if (abs(lumaDelta) > 1e-4) {',
-        '    vec3 additive = clamp(color + vec3(lumaDelta), 0.0, 1.0);',
-        '    float ratio = clamp((lC + lumaDelta) / max(lC, 0.02), 0.52, 1.62);',
-        '    vec3 scaled = clamp(color * ratio, 0.0, 1.0);',
-        '    color = mix(additive, scaled, smoothstep(0.03, 0.14, lC));',
-        '  }',
-        '  if (uPolish > 0.005) {',
-        '    vec3 sCurve = color * color * (3.0 - 2.0 * color);',
-        '    color = mix(color, sCurve, uPolish);',
-        '    float finalL = getLuma(color);',
-        '    float satScale = 1.0 + (uPolish * 0.85) * (1.0 - abs(finalL * 2.0 - 1.0));',
-        '    color = clamp(vec3(finalL) + (color - vec3(finalL)) * satScale, 0.0, 1.0);',
-        '  }',
-        '  fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);',
-        '}',
-      ].join('\\n');
-
-      const compileShader = (glCtx, type, source) => {
-        const sh = glCtx.createShader(type);
-        if (!sh) return null;
-        glCtx.shaderSource(sh, source);
-        glCtx.compileShader(sh);
-        if (!glCtx.getShaderParameter(sh, glCtx.COMPILE_STATUS)) {
-          try { console.warn('Love Flix shader error:', glCtx.getShaderInfoLog(sh)); } catch {}
-          glCtx.deleteShader(sh);
-          return null;
-        }
-        return sh;
-      };
-
-      const buildProgram = (glCtx, vsSrc, fsSrc) => {
-        const vs = compileShader(glCtx, glCtx.VERTEX_SHADER, vsSrc);
-        const fs = compileShader(glCtx, glCtx.FRAGMENT_SHADER, fsSrc);
-        if (!vs || !fs) return null;
-        const prog = glCtx.createProgram();
-        glCtx.attachShader(prog, vs);
-        glCtx.attachShader(prog, fs);
-        glCtx.bindAttribLocation(prog, 0, 'aPos');
-        glCtx.linkProgram(prog);
-        glCtx.deleteShader(vs);
-        glCtx.deleteShader(fs);
-        if (!glCtx.getProgramParameter(prog, glCtx.LINK_STATUS)) {
-          try { console.warn('Love Flix program link error:', glCtx.getProgramInfoLog(prog)); } catch {}
-          glCtx.deleteProgram(prog);
-          return null;
-        }
-        return prog;
-      };
-
-      const ensureWebGlFbo = (w, h) => {
-        if (!gl || !glFbo || !glFboTex) return false;
-        if (glFboW === w && glFboH === h) return true;
-        glFboW = w;
-        glFboH = h;
-        gl.bindTexture(gl.TEXTURE_2D, glFboTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo);
-        const fboOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        if (!fboOk) {
-          gl = null;
-          glVao = null;
-          glProg1 = null;
-          glProg2 = null;
-          glFbo = null;
-          glFboTex = null;
-          glFboW = 0;
-          glFboH = 0;
-          try {
-            ctx2d = renderCanvas.getContext('2d', { alpha: false });
-            if (ctx2d) glUse2dFallback = true;
-          } catch {}
-          return false;
-        }
-        return true;
-      };
-
-      const ensureWebGlPipeline = () => {
-        if (glBlockedByCors || !renderCanvas) return false;
-        if (gl && glProg1 && glProg2 && glTex && glFbo) return true;
-        if (glInitTried && !gl && !glUse2dFallback) return false;
-        if (!glInitTried) {
-          glInitTried = true;
-          try {
-            const ctx = renderCanvas.getContext('webgl2', {
-              alpha: false,
-              antialias: false,
-              depth: false,
-              stencil: false,
-              powerPreference: 'high-performance',
-              preserveDrawingBuffer: false,
-            });
-            if (ctx) {
-              const p1 = buildProgram(ctx, VS_FLIP_SRC, FS_PASS1_SRC);
-              const p2 = buildProgram(ctx, VS_PASS_SRC, FS_PASS2_SRC);
-              if (p1 && p2) {
-                const vao = typeof ctx.createVertexArray === 'function' ? ctx.createVertexArray() : null;
-                if (vao) ctx.bindVertexArray(vao);
-                const buf = ctx.createBuffer();
-                ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
-                ctx.bufferData(
-                  ctx.ARRAY_BUFFER,
-                  new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
-                  ctx.STATIC_DRAW
-                );
-                ctx.enableVertexAttribArray(0);
-                ctx.vertexAttribPointer(0, 2, ctx.FLOAT, false, 0, 0);
-                if (vao) ctx.bindVertexArray(null);
-
-                const tex = ctx.createTexture();
-                ctx.bindTexture(ctx.TEXTURE_2D, tex);
-                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE);
-                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE);
-                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.LINEAR);
-                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.LINEAR);
-
-                const fboTex = ctx.createTexture();
-                ctx.bindTexture(ctx.TEXTURE_2D, fboTex);
-                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE);
-                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE);
-                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.LINEAR);
-                ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.LINEAR);
-
-                const fbo = ctx.createFramebuffer();
-                ctx.bindFramebuffer(ctx.FRAMEBUFFER, fbo);
-                ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, fboTex, 0);
-                ctx.bindFramebuffer(ctx.FRAMEBUFFER, null);
-
-                gl = ctx;
-                glVao = vao;
-                glProg1 = p1;
-                glProg2 = p2;
-                glTex = tex;
-                glFbo = fbo;
-                glFboTex = fboTex;
-                glFboW = 0;
-                glFboH = 0;
-                glLoc1 = {
-                  uTex: ctx.getUniformLocation(p1, 'uTex'),
-                  uSrcSize: ctx.getUniformLocation(p1, 'uSrcSize'),
-                  uDstSize: ctx.getUniformLocation(p1, 'uDstSize'),
-                  uDeblock: ctx.getUniformLocation(p1, 'uDeblock'),
-                  uSrcSharpen: ctx.getUniformLocation(p1, 'uSrcSharpen'),
-                  uAntiRing: ctx.getUniformLocation(p1, 'uAntiRing'),
-                  uDownscale: ctx.getUniformLocation(p1, 'uDownscale'),
-                };
-                glLoc2 = {
-                  uTex: ctx.getUniformLocation(p2, 'uTex'),
-                  uSrcSize: ctx.getUniformLocation(p2, 'uSrcSize'),
-                  uDstSize: ctx.getUniformLocation(p2, 'uDstSize'),
-                  uEdgeTighten: ctx.getUniformLocation(p2, 'uEdgeTighten'),
-                  uFineSharp: ctx.getUniformLocation(p2, 'uFineSharp'),
-                  uMedClarity: ctx.getUniformLocation(p2, 'uMedClarity'),
-                  uPolish: ctx.getUniformLocation(p2, 'uPolish'),
-                };
-                renderCanvas.addEventListener('webglcontextlost', (e) => {
-                  e.preventDefault();
-                  gl = null;
-                  glVao = null;
-                  glProg1 = null;
-                  glProg2 = null;
-                  glTex = null;
-                  glFbo = null;
-                  glFboTex = null;
-                  glFboW = 0;
-                  glFboH = 0;
-                  glInitTried = false;
-                });
-                return true;
-              }
-            }
-          } catch {
-            gl = null;
-          }
-          try {
-            ctx2d = renderCanvas.getContext('2d', { alpha: false });
-            if (ctx2d) {
-              glUse2dFallback = true;
-              return true;
-            }
-          } catch {}
-          return false;
-        }
-        return glUse2dFallback && Boolean(ctx2d);
-      };
-
-      const computePipelineParams = () => {
-        const natW = video.videoWidth || 0;
-        const natH = video.videoHeight || 0;
-        if (!natW || !natH || glBlockedByCors || document.pictureInPictureElement === video) {
-          return {
-            active: false,
-            outW: natW,
-            outH: natH,
-            deblock: 0,
-            srcSharpen: 0,
-            edgeTighten: 0,
-            fineSharp: 0,
-            medClarity: 0,
-            polish: 0,
-            antiRing: 0.62,
-            downscale: 0,
-          };
-        }
-        const { outW, outH } = computeTargetDimensions(natW, natH, qualityPref);
-        if (qualityPref === 'auto' && natH >= 720) {
-          return {
-            active: false,
-            outW: natW,
-            outH: natH,
-            deblock: 0,
-            srcSharpen: 0,
-            edgeTighten: 0,
-            fineSharp: 0,
-            medClarity: 0,
-            polish: 0,
-            antiRing: 0.62,
-            downscale: 0,
-          };
-        }
-        const ratio = outH / natH;
-        let deblock = 0;
-        let srcSharpen = 0;
-        let edgeTighten = 0;
-        let fineSharp = 0;
-        let medClarity = 0;
-        let polish = 0;
-        let antiRing = 0.62;
-        let downscale = 0;
-
-        if (ratio < 0.88) {
-          downscale = 1;
-          if (qualityPref === '720p') {
-            fineSharp = 0.16;
-          }
-        } else if (qualityPref === '1080p') {
-          if (natH <= 540) {
-            deblock = 0.22;
-            srcSharpen = 1.05;
-            edgeTighten = 1.35;
-            fineSharp = 1.08;
-            medClarity = 0.82;
-            polish = 0.11;
-            antiRing = 0.56;
-          } else if (natH < 1000) {
-            deblock = 0.18;
-            srcSharpen = 0.88;
-            edgeTighten = 1.15;
-            fineSharp = 0.92;
-            medClarity = 0.66;
-            polish = 0.09;
-            antiRing = 0.62;
-          } else {
-            deblock = 0.12;
-            srcSharpen = 0.65;
-            edgeTighten = 0.82;
-            fineSharp = 0.78;
-            medClarity = 0.50;
-            polish = 0.08;
-            antiRing = 0.72;
-          }
-        } else if (qualityPref === 'auto') {
-          deblock = 0.08;
-          srcSharpen = 0.14;
-          edgeTighten = 0.12;
-          fineSharp = 0.12;
-          medClarity = 0.0;
-          polish = 0.0;
-          antiRing = 0.74;
-        } else if (outH >= 720) {
-          deblock = 0.12;
-          srcSharpen = 0.42;
-          edgeTighten = 0.45;
-          fineSharp = 0.38;
-          medClarity = 0.22;
-          polish = 0.03;
-        } else if (natH < outH) {
-          deblock = 0.10;
-          srcSharpen = 0.22;
-          edgeTighten = 0.22;
-          fineSharp = 0.20;
-          medClarity = 0.08;
-        }
-        return { active: true, outW, outH, deblock, srcSharpen, edgeTighten, fineSharp, medClarity, polish, antiRing, downscale };
-      };
-
-      const drawProcessedVideoFrame = () => {
-        if (!lastPipelineParams.active || glBlockedByCors) return false;
-        if ((video.videoWidth || 0) <= 0 || (video.videoHeight || 0) <= 0 || video.readyState < 2) return false;
-        if (!ensureWebGlPipeline()) return false;
-        const natW = video.videoWidth;
-        const natH = video.videoHeight;
-        const outW = lastPipelineParams.outW;
-        const outH = lastPipelineParams.outH;
-        if (renderCanvas.width !== outW || renderCanvas.height !== outH) {
-          renderCanvas.width = outW;
-          renderCanvas.height = outH;
-        }
-        try {
-          if (glUse2dFallback && ctx2d) {
-            ctx2d.imageSmoothingEnabled = true;
-            ctx2d.imageSmoothingQuality = lastPipelineParams.downscale ? 'low' : 'high';
-            ctx2d.filter = qualityPref === '1080p' ? 'contrast(1.1) saturate(1.08) brightness(1.02)' : 'none';
-            ctx2d.drawImage(video, 0, 0, outW, outH);
-            lastDrawnTime = video.currentTime || 0;
-            return true;
-          }
-          if (!ensureWebGlFbo(outW, outH)) {
-            if (glUse2dFallback && ctx2d) {
-              ctx2d.imageSmoothingEnabled = true;
-              ctx2d.imageSmoothingQuality = lastPipelineParams.downscale ? 'low' : 'high';
-              ctx2d.drawImage(video, 0, 0, outW, outH);
-              lastDrawnTime = video.currentTime || 0;
-              return true;
-            }
-            return false;
-          }
-
-          if (glVao) gl.bindVertexArray(glVao);
-
-          // Pass 1: Bilateral Deblock + Source-Scale De-Blur + Catmull-Rom Bicubic -> FBO
-          gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo);
-          gl.viewport(0, 0, outW, outH);
-          gl.useProgram(glProg1);
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, glTex);
-          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
-          gl.uniform1i(glLoc1.uTex, 0);
-          gl.uniform2f(glLoc1.uSrcSize, natW, natH);
-          gl.uniform2f(glLoc1.uDstSize, outW, outH);
-          gl.uniform1f(glLoc1.uDeblock, lastPipelineParams.deblock);
-          gl.uniform1f(glLoc1.uSrcSharpen, lastPipelineParams.srcSharpen);
-          gl.uniform1f(glLoc1.uAntiRing, lastPipelineParams.antiRing);
-          gl.uniform1f(glLoc1.uDownscale, lastPipelineParams.downscale);
-          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-          // Pass 2: Iterative Sobel Edge Tightening + Dual-Band Restoration + Cinema Polish -> Canvas
-          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-          gl.viewport(0, 0, outW, outH);
-          gl.useProgram(glProg2);
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, glFboTex);
-          gl.uniform1i(glLoc2.uTex, 0);
-          gl.uniform2f(glLoc2.uSrcSize, natW, natH);
-          gl.uniform2f(glLoc2.uDstSize, outW, outH);
-          gl.uniform1f(glLoc2.uEdgeTighten, lastPipelineParams.edgeTighten);
-          gl.uniform1f(glLoc2.uFineSharp, lastPipelineParams.fineSharp);
-          gl.uniform1f(glLoc2.uMedClarity, lastPipelineParams.medClarity);
-          gl.uniform1f(glLoc2.uPolish, lastPipelineParams.polish);
-          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-          if (glVao) gl.bindVertexArray(null);
-          lastDrawnTime = video.currentTime || 0;
-          return true;
-        } catch (err) {
-          if (err && (err.name === 'SecurityError' || String(err).includes('tainted'))) {
-            glBlockedByCors = true;
-            deactivateCanvasPipeline();
-          }
-          return false;
-        }
-      };
-
-      const stopCanvasLoop = () => {
-        glLoopActive = false;
-        if (glScheduleHandle) {
-          try { cancelAnimationFrame(glScheduleHandle); } catch {}
-          glScheduleHandle = 0;
-        }
-        if (glRvfcHandle && typeof video.cancelVideoFrameCallback === 'function') {
-          try { video.cancelVideoFrameCallback(glRvfcHandle); } catch {}
-          glRvfcHandle = 0;
-        }
-      };
-
-      const deactivateCanvasPipeline = () => {
-        stopCanvasLoop();
-        if (renderCanvas) renderCanvas.classList.remove('active');
-        video.style.filter = '';
-        renderActiveSubtitleCues();
-      };
-
-      const armRvfcProbe = () => {
-        if (!glLoopActive || typeof video.requestVideoFrameCallback !== 'function') return;
-        glRvfcHandle = video.requestVideoFrameCallback(() => {
-          hasNewRvfcFrame = true;
-          if (glLoopActive) armRvfcProbe();
-        });
-      };
-
-      const scheduleNextFrame = () => {
-        if (!glLoopActive || !lastPipelineParams.active || document.hidden || video.paused || video.ended) {
-          stopCanvasLoop();
-          return;
-        }
-        glScheduleHandle = requestAnimationFrame(() => {
-          if (!glLoopActive) return;
-          const ct = video.currentTime || 0;
-          if (hasNewRvfcFrame || Math.abs(ct - lastDrawnTime) > 0.0005 || !renderCanvas.classList.contains('active')) {
-            hasNewRvfcFrame = false;
-            if (drawProcessedVideoFrame() && !renderCanvas.classList.contains('active')) {
-              renderCanvas.classList.add('active');
-              syncMediaSurfaceOpacity(getEffectiveTrimStart() > 0 && !trimRevealDone ? '0' : '1');
-              applySmartVideoScale();
-              renderActiveSubtitleCues();
-            }
-          }
-          scheduleNextFrame();
-        });
-      };
-
-      const configureQualityEngine = () => {
-        lastPipelineParams = computePipelineParams();
-        lastEffectiveOutH = lastPipelineParams.outH || (video.videoHeight || 0);
-        if (!lastPipelineParams.active) {
-          deactivateCanvasPipeline();
-          return;
-        }
-        if (renderCanvas.width !== lastPipelineParams.outW || renderCanvas.height !== lastPipelineParams.outH) {
-          renderCanvas.width = lastPipelineParams.outW;
-          renderCanvas.height = lastPipelineParams.outH;
-        }
-        const ok = drawProcessedVideoFrame();
-        if (ok) {
-          renderCanvas.classList.add('active');
+${qualityEcosystemEnabled ? `
+      VideoQualitySettings.initFromQuery(qualityPref);
+      qualityManager = VideoQualityManager.createManager({
+        video,
+        renderCanvas,
+        onVisualActivate(plan) {
+          lastEffectiveOutH = (plan && plan.outputHeight) || (video.videoHeight || 0);
           syncMediaSurfaceOpacity(getEffectiveTrimStart() > 0 && !trimRevealDone ? '0' : '1');
           applySmartVideoScale();
           renderActiveSubtitleCues();
-        }
-        if (glBlockedByCors) {
-          const boostContrast = qualityPref === '1080p' ? 'contrast(1.1) saturate(1.08)' : '';
-          video.style.filter = boostContrast;
-          renderCanvas.classList.remove('active');
+        },
+        onVisualDeactivate(plan) {
+          lastEffectiveOutH = (plan && plan.outputHeight) || (video.videoHeight || 0);
           renderActiveSubtitleCues();
-          return;
-        }
-        if (!video.paused && !video.ended && !document.hidden && !glLoopActive) {
-          glLoopActive = true;
-          hasNewRvfcFrame = true;
-          armRvfcProbe();
-          scheduleNextFrame();
-        }
+        },
+        onStateChanged(_state, plan) {
+          lastEffectiveOutH = (plan && plan.outputHeight) || (video.videoHeight || 0);
+          if (!settingsOpen) return;
+          if (settingsView === 'main' || settingsView === 'quality' || settingsView === 'info') {
+            renderSettingsBody();
+          } else if (settingsView === 'enhancement') {
+            const statusEl = document.getElementById('enhancementStatusBanner');
+            if (statusEl && plan) {
+              const caps = qualityManager.getCapabilities();
+              const backendText = caps.backend === 'webgl2'
+                ? 'GPU WebGL2 ativa'
+                : caps.backend === 'canvas2d'
+                  ? 'Fallback 2D ativo'
+                  : 'Modo fonte nativa';
+              statusEl.textContent = (plan.noticeText || '') + ' · ' + backendText + (caps.webGpuAvailable ? ' (WebGPU suportada)' : '');
+            }
+          }
+        },
+        onNotifyUser(msg) {
+          flashHud(hudFlashCenter, msg);
+        },
+        onNotifyParentQuality(res) {
+          postToParent({ type: 'LOVEFLIX_QUALITY_CHANGE', qualityPref: res });
+        },
+      });
+` : ''}
+
+      const drawProcessedVideoFrame = () => {
+        if (!qualityManager) return false;
+        return qualityManager.drawSingleFrame();
       };
 
-      const findBestHlsLevelForPref = (levels, pref) => {
-        if (!Array.isArray(levels) || levels.length === 0) return { targetIdx: -1, capIdx: -1 };
-        const entries = levels.map((lvl, idx) => ({
-          idx,
-          h: Number(lvl && lvl.height) || 0,
-          bw: Number(lvl && lvl.bitrate) || 0,
-        }));
-        const hasHeights = entries.some((e) => e.h > 0);
-        if (pref === 'auto') {
-          if (!hasHeights) return { targetIdx: -1, capIdx: -1 };
-          const under1080 = entries.filter((e) => e.h > 0 && e.h <= 1080);
-          under1080.sort((a, b) => b.h - a.h || b.bw - a.bw);
-          const capIdx = under1080.length > 0 && under1080.length < entries.length ? under1080[0].idx : -1;
-          return { targetIdx: -1, capIdx };
+      const stopCanvasLoop = () => {
+        if (qualityManager) qualityManager.stopLoop();
+      };
+
+      const configureQualityEngine = () => {
+        if (!qualityManager) {
+          lastEffectiveOutH = video.videoHeight || 0;
+          return;
         }
-        if (pref === 'saver') {
-          const sortedLow = entries.slice().sort((a, b) => (a.h || 9999) - (b.h || 9999) || a.bw - b.bw);
-          const minIdx = sortedLow[0] ? sortedLow[0].idx : 0;
-          return { targetIdx: minIdx, capIdx: minIdx };
-        }
-        const targetH = parseInt(pref, 10) || 1080;
-        if (!hasHeights) {
-          const byBw = entries.slice().sort((a, b) => b.bw - a.bw);
-          if (byBw.length === 1) return { targetIdx: byBw[0].idx, capIdx: byBw[0].idx };
-          if (targetH >= 1080) return { targetIdx: byBw[0].idx, capIdx: byBw[0].idx };
-          if (targetH >= 720) {
-            const pick = byBw[Math.min(byBw.length - 1, Math.floor(byBw.length * 0.35))];
-            return { targetIdx: pick.idx, capIdx: pick.idx };
-          }
-          if (targetH >= 480) {
-            const pick = byBw[Math.min(byBw.length - 1, Math.floor(byBw.length * 0.65))];
-            return { targetIdx: pick.idx, capIdx: pick.idx };
-          }
-          const lowPick = byBw[byBw.length - 1];
-          return { targetIdx: lowPick.idx, capIdx: lowPick.idx };
-        }
-        const atOrBelow = entries.filter((e) => e.h > 0 && e.h <= targetH);
-        atOrBelow.sort((a, b) => b.h - a.h || b.bw - a.bw);
-        if (atOrBelow.length > 0) {
-          return { targetIdx: atOrBelow[0].idx, capIdx: atOrBelow[0].idx };
-        }
-        const above = entries.filter((e) => e.h > targetH);
-        above.sort((a, b) => a.h - b.h || a.bw - b.bw);
-        if (above.length > 0) {
-          return { targetIdx: above[0].idx, capIdx: above[0].idx };
-        }
-        return { targetIdx: -1, capIdx: -1 };
+        const plan = qualityManager.reconfigure(false);
+        lastEffectiveOutH = (plan && plan.outputHeight) || (video.videoHeight || 0);
       };
 
       const applyQualitySelection = (nextPref, notifyParent) => {
-        qualityPref = normalizeQualityPref(nextPref);
-        if (activeHls && Array.isArray(activeHls.levels) && activeHls.levels.length > 0) {
-          const picked = findBestHlsLevelForPref(activeHls.levels, qualityPref);
-          activeHls.autoLevelCapping = picked.capIdx;
-          if (activeHls.currentLevel !== picked.targetIdx) {
-            activeHls.currentLevel = picked.targetIdx;
-          }
+        if (!qualityManager) {
+          // Canal 3 stays strictly untouched
+          qualityPref = 'auto';
+          return;
         }
-        configureQualityEngine();
+        qualityPref = normalizeQualityPref(nextPref);
         if (notifyParent) {
-          postToParent({ type: 'LOVEFLIX_QUALITY_CHANGE', qualityPref });
-          const hudLabels = {
-            auto: 'Qualidade: Automática',
-            '1080p': '1080p Full HD ativa',
-            '720p': 'Qualidade: 720p HD',
-            '480p': 'Qualidade: 480p',
-            '360p': 'Qualidade: 360p',
-            saver: 'Qualidade Baixa (Economia)',
-          };
-          flashHud(hudFlashCenter, hudLabels[qualityPref] || 'Qualidade atualizada');
+          qualityManager.updateSettings({ resolution: qualityPref }, true, true);
+        } else {
+          qualityManager.applyExternalResolution(qualityPref, false);
         }
         if (settingsOpen) renderSettingsBody();
       };
 
       document.addEventListener('visibilitychange', () => {
+        if (!qualityManager) return;
         if (document.hidden) {
           stopCanvasLoop();
         } else {
@@ -2716,25 +2174,29 @@ export function renderDirectVideoHtml(
         }
       });
       window.addEventListener('resize', () => {
-        if (qualityPref === 'auto') configureQualityEngine();
+        if (qualityManager && qualityManager.getState().resolution === 'auto') {
+          configureQualityEngine();
+        }
       });
+      const cleanupQualityResources = () => {
+        if (qualityManager) {
+          try { qualityManager.dispose(); } catch {}
+        }
+      };
+      window.addEventListener('pagehide', cleanupQualityResources);
+      window.addEventListener('beforeunload', cleanupQualityResources);
 
       const getCurrentQualityText = () => {
+        if (qualityManager) return qualityManager.getSummaryLabel();
         const natH = video.videoHeight || 0;
-        const outH = lastEffectiveOutH || natH;
-        if (qualityPref === 'saver') return 'Baixa';
-        if (qualityPref === '1080p') return '1080p';
-        if (qualityPref === '720p') return '720p';
-        if (qualityPref === '480p') return '480p';
-        if (qualityPref === '360p') return '360p';
-        if (outH > 0) return 'Automática (' + outH + 'p)';
-        if (activeHls && Array.isArray(activeHls.levels) && activeHls.levels.length > 0) {
-          const autoLvl = activeHls.loadLevel >= 0 ? activeHls.levels[activeHls.loadLevel] : null;
-          if (autoLvl && autoLvl.height) {
-            return 'Automática (' + Math.min(1080, Number(autoLvl.height)) + 'p)';
-          }
-        }
-        return 'Automática';
+        return natH > 0 ? (natH + 'p') : 'Automática';
+      };
+
+      const getCurrentEnhancementText = () => {
+        if (!qualityManager) return '';
+        const st = qualityManager.getState();
+        if (!st.enhancementEnabled && !st.upscalingEnabled) return 'Desativado';
+        return st.performanceMode === 'balanced' ? 'Equilibrado' : 'Qualidade';
       };
 
       const getCurrentSubText = () => {
@@ -2883,14 +2345,18 @@ export function renderDirectVideoHtml(
           panelHeaderIcon.className = 'panel-icon';
           panelHeaderTitle.textContent = 'Configurações';
 
-          const items = [
-            { id: 'quality', icon: ICON_HD, label: 'Qualidade', val: getCurrentQualityText(), highlight: true },
+          const items = [];
+          if (qualityManager) {
+            items.push({ id: 'quality', icon: ICON_HD, label: 'Qualidade', val: getCurrentQualityText(), highlight: true });
+            items.push({ id: 'enhancement', icon: ICON_GEAR, label: 'Aprimoramento', val: getCurrentEnhancementText() });
+          }
+          items.push(
             { id: 'speed', icon: ICON_SPEED, label: 'Velocidade', val: String(video.playbackRate || 1) + 'x' },
             { id: 'subtitles', icon: ICON_CC, label: 'Legendas', val: getCurrentSubText() },
             { id: 'audio', icon: ICON_VOL_ON, label: 'Áudio', val: getCurrentAudioText() },
             { id: 'screen', icon: ICON_SCREEN, label: 'Tela', val: getCurrentScreenText() },
-            { id: 'info', icon: ICON_INFO, label: 'Informações', val: '' },
-          ];
+            { id: 'info', icon: ICON_INFO, label: 'Informações', val: '' }
+          );
           items.forEach((item) => {
             const row = document.createElement('button');
             row.type = 'button';
@@ -2929,46 +2395,193 @@ export function renderDirectVideoHtml(
           return;
         }
 
-        if (settingsView === 'quality') {
+        if (settingsView === 'quality' && qualityManager) {
           panelHeaderIcon.innerHTML = ICON_HD;
           panelHeaderIcon.className = 'panel-icon accent';
-          panelHeaderTitle.textContent = 'Qualidade de Vídeo';
+          panelHeaderTitle.textContent = 'Qualidade de Vídeo (Canal ' + CHANNEL_ID + ')';
 
-          QUALITY_TIERS.forEach((tier) => {
-            panelBody.appendChild(
-              createRadioRow(tier.label, qualityPref === tier.id, {
-                recommended: Boolean(tier.recommended),
-                hdBadge: Boolean(tier.hdBadge),
-                leafBadge: Boolean(tier.leafBadge),
-                onClick: () => {
-                  applyQualitySelection(tier.id, true);
-                },
-              })
-            );
+          const st = qualityManager.getState();
+          const plan = qualityManager.getPlan();
+
+          qualityManager.RESOLUTION_OPTIONS.forEach((opt) => {
+            const desc = qualityManager.getOptionDescriptor(opt.id);
+            const row = createRadioRow(opt.label, st.resolution === opt.id, {
+              hdBadge: Boolean(opt.hdBadge),
+              recommended: Boolean(opt.recommended),
+              onClick: () => {
+                applyQualitySelection(opt.id, true);
+              },
+            });
+            if (!opt.recommended && desc && desc.tag) {
+              const tagEl = document.createElement('span');
+              tagEl.className = desc.tagKind === 'native'
+                ? 'pill-native'
+                : desc.tagKind === 'upscale'
+                  ? 'pill-upscale'
+                  : desc.tagKind === 'muted'
+                    ? 'pill-muted'
+                    : 'pill-hd';
+              tagEl.textContent = desc.tag;
+              row.appendChild(tagEl);
+            }
+            panelBody.appendChild(row);
           });
 
-          const natH = video.videoHeight || 0;
-          const outH = lastEffectiveOutH || natH;
-          if (natH > 0) {
-            const note = document.createElement('p');
-            note.className = 'muted-note';
-            if (qualityPref === '1080p') {
-              note.textContent = natH < 1000
-                ? 'Super-Resolução ativa: ' + natH + 'p → 1080p Full HD'
-                : '1080p Full HD (reconstrução e nitidez ativa)';
-            } else if (qualityPref === 'auto') {
-              note.textContent = outH > natH
-                ? 'Ajuste automático: ' + natH + 'p → ' + outH + 'p'
-                : 'Resolução automática: ' + natH + 'p';
-            } else if (qualityPref === 'saver') {
-              note.textContent = 'Modo econômico ativo (' + outH + 'p)';
-            } else {
-              note.textContent = outH > natH
-                ? 'Aprimorado para ' + outH + 'p (fonte ' + natH + 'p)'
-                : 'Resolução real ativa: ' + outH + 'p';
-            }
-            panelBody.appendChild(note);
+          if (plan && plan.noticeText) {
+            const banner = document.createElement('div');
+            banner.className = 'status-banner';
+            const srcLabel = plan.sourceTierHeight > 0 ? ('Fonte detectada: ' + plan.sourceTierHeight + 'p · ') : '';
+            banner.textContent = srcLabel + plan.noticeText;
+            panelBody.appendChild(banner);
           }
+
+          const jumpBtn = document.createElement('button');
+          jumpBtn.type = 'button';
+          jumpBtn.className = 'menu-row';
+          jumpBtn.style.marginTop = '4px';
+          jumpBtn.innerHTML = '<span class="menu-row-left"><span class="menu-row-icon">' + ICON_GEAR + '</span><span class="menu-row-label">Aprimoramento, Upscaling e Nitidez</span></span><span class="menu-row-right"><span>' + getCurrentEnhancementText() + '</span>' + ICON_CHEVRON_RIGHT + '</span>';
+          jumpBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            openSettingsView('enhancement');
+          });
+          panelBody.appendChild(jumpBtn);
+          return;
+        }
+
+        if (settingsView === 'enhancement' && qualityManager) {
+          panelHeaderIcon.innerHTML = ICON_GEAR;
+          panelHeaderIcon.className = 'panel-icon accent';
+          panelHeaderTitle.textContent = 'Aprimoramento (Canal ' + CHANNEL_ID + ')';
+
+          const st = qualityManager.getState();
+          const plan = qualityManager.getPlan();
+          const caps = qualityManager.getCapabilities();
+
+          const createToggleRow = (title, sub, isOn, onToggle) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'toggle-row';
+            const left = document.createElement('span');
+            left.className = 'toggle-text';
+            const tSpan = document.createElement('span');
+            tSpan.className = 'toggle-title';
+            tSpan.textContent = title;
+            const sSpan = document.createElement('span');
+            sSpan.className = 'toggle-sub';
+            sSpan.textContent = sub;
+            left.appendChild(tSpan);
+            left.appendChild(sSpan);
+            const sw = document.createElement('span');
+            sw.className = 'switch-track' + (isOn ? ' on' : '');
+            const th = document.createElement('span');
+            th.className = 'switch-thumb';
+            sw.appendChild(th);
+            btn.appendChild(left);
+            btn.appendChild(sw);
+            btn.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              onToggle();
+              renderSettingsBody();
+            });
+            return btn;
+          };
+
+          panelBody.appendChild(
+            createToggleRow(
+              'Aprimoramento de imagem',
+              'Restaura nitidez, bordas e microcontraste em tempo real',
+              st.enhancementEnabled,
+              () => qualityManager.updateSettings({ enhancementEnabled: !st.enhancementEnabled }, true, false)
+            )
+          );
+
+          panelBody.appendChild(
+            createToggleRow(
+              'Upscaling até 1080p',
+              'Ampliação bicúbica Catmull-Rom quando a fonte for inferior a 1080p',
+              st.upscalingEnabled,
+              () => qualityManager.updateSettings({ upscalingEnabled: !st.upscalingEnabled }, true, false)
+            )
+          );
+
+          const sliderCard = document.createElement('div');
+          sliderCard.className = 'slider-card';
+          const sHead = document.createElement('div');
+          sHead.className = 'slider-head';
+          const sLbl = document.createElement('span');
+          sLbl.textContent = 'Nitidez (Sharpening)';
+          const sVal = document.createElement('span');
+          sVal.id = 'sharpValueLabel';
+          sVal.className = 'slider-val';
+          sVal.textContent = st.enhancementEnabled ? (st.sharpeningLevel + '%') : 'Desativada';
+          sHead.appendChild(sLbl);
+          sHead.appendChild(sVal);
+
+          const rangeInput = document.createElement('input');
+          rangeInput.type = 'range';
+          rangeInput.className = 'sharp-range';
+          rangeInput.min = '0';
+          rangeInput.max = '100';
+          rangeInput.step = '2';
+          rangeInput.value = String(st.sharpeningLevel);
+          rangeInput.disabled = !st.enhancementEnabled;
+          rangeInput.addEventListener('click', (ev) => ev.stopPropagation());
+          rangeInput.addEventListener('input', (ev) => {
+            ev.stopPropagation();
+            const val = Number(rangeInput.value);
+            sVal.textContent = val + '%';
+            qualityManager.updateSettings({ sharpeningLevel: val }, false, false);
+          });
+
+          sliderCard.appendChild(sHead);
+          sliderCard.appendChild(rangeInput);
+          panelBody.appendChild(sliderCard);
+
+          panelBody.appendChild(
+            createToggleRow(
+              'Redução de ruído',
+              'Filtro bilateral anti-blocos de compressão sem apagar texturas',
+              st.denoiseEnabled,
+              () => qualityManager.updateSettings({ denoiseEnabled: !st.denoiseEnabled }, true, false)
+            )
+          );
+
+          const modeCard = document.createElement('div');
+          modeCard.className = 'slider-card';
+          const modeTitle = document.createElement('div');
+          modeTitle.className = 'slider-head';
+          modeTitle.textContent = 'Modo de desempenho';
+          const modeGrid = document.createElement('div');
+          modeGrid.className = 'mode-grid';
+
+          const mkModeBtn = (id, label, sub) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'mode-btn' + (st.performanceMode === id ? ' selected' : '');
+            b.innerHTML = '<span>' + label + '</span><span class="mode-btn-sub">' + sub + '</span>';
+            b.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              qualityManager.updateSettings({ performanceMode: id }, true, false);
+              renderSettingsBody();
+            });
+            return b;
+          };
+          modeGrid.appendChild(mkModeBtn('balanced', 'Equilibrado', 'Fluidez e menor GPU'));
+          modeGrid.appendChild(mkModeBtn('quality', 'Qualidade', 'Máxima definição'));
+          modeCard.appendChild(modeTitle);
+          modeCard.appendChild(modeGrid);
+          panelBody.appendChild(modeCard);
+
+          const banner = document.createElement('div');
+          banner.id = 'enhancementStatusBanner';
+          banner.className = 'status-banner';
+          const backendText = caps.backend === 'webgl2'
+            ? 'GPU WebGL2 ativa'
+            : caps.backend === 'canvas2d'
+              ? 'Fallback 2D ativo'
+              : 'Modo fonte nativa';
+          banner.textContent = (plan && plan.noticeText ? (plan.noticeText + ' · ') : '') + backendText + (caps.webGpuAvailable ? ' (WebGPU suportada)' : '');
+          panelBody.appendChild(banner);
           return;
         }
 
@@ -3680,12 +3293,14 @@ export function renderDirectVideoHtml(
         const shouldResumePlay = !userPaused;
         try { activeHls.destroy(); } catch {}
         activeHls = null;
+        if (qualityManager) qualityManager.setHlsInstance(null);
         showSpinner();
         ensureAudibleIfNotUserMuted();
         video.src = src;
         video.load();
         const onNativeSwitchMeta = () => {
           ensureAudibleIfNotUserMuted();
+          if (qualityManager) qualityManager.reconfigure(false);
           if (resumeAt > 0.5) {
             try { video.currentTime = resumeAt; } catch {}
           }
@@ -4197,7 +3812,11 @@ export function renderDirectVideoHtml(
         };
 
         const applyPreferredQualityCap = () => {
-          applyQualitySelection(qualityPref, false);
+          if (qualityManager) {
+            qualityManager.setHlsInstance(hls);
+          } else {
+            applyQualitySelection(qualityPref, false);
+          }
         };
 
         hls.loadSource(src);
@@ -4206,7 +3825,7 @@ export function renderDirectVideoHtml(
         hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
           applyPreferredQualityCap();
           applyPreferredAudioTrack();
-          if (settingsOpen && (settingsView === 'main' || settingsView === 'quality' || settingsView === 'audio')) {
+          if (settingsOpen && (settingsView === 'main' || settingsView === 'quality' || settingsView === 'enhancement' || settingsView === 'audio')) {
             renderSettingsBody();
           }
           safePlay();
@@ -4278,7 +3897,11 @@ export function renderDirectVideoHtml(
         });
       } else {
         video.src = src;
-        video.addEventListener('loadedmetadata', safePlay, { once: true });
+        if (qualityManager) qualityManager.setHlsInstance(null);
+        video.addEventListener('loadedmetadata', () => {
+          configureQualityEngine();
+          safePlay();
+        }, { once: true });
         safePlay();
       }
     })();

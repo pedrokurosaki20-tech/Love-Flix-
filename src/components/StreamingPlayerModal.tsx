@@ -1383,6 +1383,7 @@ export const StreamingPlayerModal: React.FC = () => {
         const nativeParams = new URLSearchParams({
           src: nativeCapturedStream.streamUrl,
           kind: nativeCapturedStream.streamKind,
+          channel: String(activePlayer.channel),
           audioPref: preferredAudio,
           subPref: preferredSubtitles,
           qualityPref: streamInitialQuality,
