@@ -26,6 +26,37 @@ export function buildVideoQualityManagerScript(): string {
 
           const getState = () => VideoQualitySettings.get();
 
+          const publishDebugState = (state, plan, caps) => {
+            try {
+              const info = (plan && plan.sourceInfo) || VideoUpscaler.inspectSource(activeHls, video);
+              window.__loveFlixVideoQualityDebug = {
+                channelId: VideoQualitySettings.channelId,
+                state: Object.assign({}, state),
+                plan: plan ? {
+                  active: plan.active,
+                  mode: plan.mode,
+                  methodLabel: plan.methodLabel,
+                  sourceWidth: plan.sourceWidth,
+                  sourceHeight: plan.sourceHeight,
+                  sourceTierHeight: plan.sourceTierHeight,
+                  outputWidth: plan.outputWidth,
+                  outputHeight: plan.outputHeight,
+                  outputTierHeight: plan.outputTierHeight,
+                  isUpscaledOutput: plan.isUpscaledOutput,
+                  isDownscaledOutput: plan.isDownscaledOutput,
+                  reasonCode: plan.reasonCode,
+                  availableNativeTiers: info.availableNativeTiers,
+                } : null,
+                capabilities: caps,
+                perf: VideoPerformanceMonitor.getStats(),
+                loopActive: engine.isLoopActive(),
+                canvasActive: Boolean(renderCanvas && renderCanvas.classList.contains('active')),
+                canvasWidth: renderCanvas ? renderCanvas.width : 0,
+                canvasHeight: renderCanvas ? renderCanvas.height : 0,
+              };
+            } catch {}
+          };
+
           const syncHlsSelection = (forceHlsSync) => {
             if (!activeHls || !Array.isArray(activeHls.levels) || activeHls.levels.length === 0) return null;
             const state = getState();
@@ -49,6 +80,7 @@ export function buildVideoQualityManagerScript(): string {
             if (result && result.ok) {
               const prevThrottle = throttle;
               const nextThrottle = VideoPerformanceMonitor.recordFrame(result.drawMs, state.performanceMode);
+              publishDebugState(state, currentPlan, engine.getCapabilities());
               if (nextThrottle !== prevThrottle) {
                 reconfigure(false);
               }
@@ -69,7 +101,9 @@ export function buildVideoQualityManagerScript(): string {
             if (!currentPlan.active) {
               engine.deactivate();
               onVisualDeactivate(currentPlan);
-              onStateChanged(state, currentPlan, caps);
+              const latestCaps = engine.getCapabilities();
+              publishDebugState(state, currentPlan, latestCaps);
+              onStateChanged(state, currentPlan, latestCaps);
               return currentPlan;
             }
 
@@ -104,7 +138,9 @@ export function buildVideoQualityManagerScript(): string {
               engine.stopLoop();
             }
 
-            onStateChanged(state, currentPlan, engine.getCapabilities());
+            const finalCaps = engine.getCapabilities();
+            publishDebugState(state, currentPlan, finalCaps);
+            onStateChanged(state, currentPlan, finalCaps);
             return currentPlan;
           };
 
@@ -115,11 +151,12 @@ export function buildVideoQualityManagerScript(): string {
           };
 
           const updateSettings = (patch, shouldNotifyHud, notifyParent) => {
-            if ('performanceMode' in patch || 'enhancementEnabled' in patch || 'upscalingEnabled' in patch) {
+            if ('performanceMode' in patch || 'enhancementEnabled' in patch || 'upscalingEnabled' in patch || 'compareMode' in patch) {
               VideoPerformanceMonitor.setManualReset();
             }
             const prev = getState();
-            const next = VideoQualitySettings.update(patch, true);
+            const persist = !('compareMode' in patch && Object.keys(patch).length === 1);
+            const next = VideoQualitySettings.update(patch, persist);
             const hlsChanged = prev.resolution !== next.resolution;
             const plan = reconfigure(hlsChanged);
 
@@ -128,7 +165,14 @@ export function buildVideoQualityManagerScript(): string {
             }
 
             if (shouldNotifyHud) {
-              if (hlsChanged && plan) {
+              if ('compareMode' in patch) {
+                const cmpMsg = next.compareMode === 'original'
+                  ? 'Comparação A/B: Original'
+                  : next.compareMode === 'split'
+                    ? 'Comparação A/B: Dividida'
+                    : 'Comparação A/B: Aprimorada';
+                onNotifyUser(cmpMsg);
+              } else if (hlsChanged && plan) {
                 onNotifyUser(plan.noticeText || ('Qualidade: ' + next.resolution));
               } else if ('enhancementEnabled' in patch) {
                 onNotifyUser(next.enhancementEnabled ? 'Aprimoramento ativado' : 'Aprimoramento desativado');
@@ -143,6 +187,12 @@ export function buildVideoQualityManagerScript(): string {
             return plan;
           };
 
+          const cycleCompareMode = (shouldNotifyHud) => {
+            const cur = getState().compareMode || 'enhanced';
+            const next = cur === 'enhanced' ? 'original' : cur === 'original' ? 'split' : 'enhanced';
+            return updateSettings({ compareMode: next }, shouldNotifyHud !== false, false);
+          };
+
           const applyExternalResolution = (rawPref, persistSetting) => {
             const norm = VideoQualitySettings.normalizeResolution(rawPref);
             VideoQualitySettings.update({ resolution: norm }, Boolean(persistSetting));
@@ -153,6 +203,9 @@ export function buildVideoQualityManagerScript(): string {
             const state = getState();
             const plan = currentPlan || VideoUpscaler.buildOutputPlan(video, activeHls, state, VideoPerformanceMonitor.getThrottleLevel(), engine.getCapabilities());
             const tierOut = plan.outputTierHeight || plan.sourceTierHeight || 0;
+            if (state.compareMode === 'original') {
+              return tierOut ? ('Original A/B (' + tierOut + 'p)') : 'Original A/B';
+            }
             if (state.resolution === 'auto') {
               if (!tierOut) return 'Automática';
               return 'Automática (' + tierOut + 'p' + (plan.isUpscaledOutput ? ' Upscale' : '') + ')';
@@ -196,12 +249,33 @@ export function buildVideoQualityManagerScript(): string {
             return { tag: '', tagKind: '', note: '' };
           };
 
+          const getDiagnosticReport = () => {
+            const state = getState();
+            const plan = currentPlan || VideoUpscaler.buildOutputPlan(video, activeHls, state, VideoPerformanceMonitor.getThrottleLevel(), engine.getCapabilities());
+            const caps = engine.getCapabilities();
+            const info = plan.sourceInfo || VideoUpscaler.inspectSource(activeHls, video);
+            const nativeList = info.availableNativeTiers && info.availableNativeTiers.length
+              ? info.availableNativeTiers.map((t) => t + 'p').join(', ')
+              : (plan.sourceTierHeight ? (plan.sourceTierHeight + 'p') : 'Detectando...');
+            return {
+              sourceText: plan.sourceWidth > 0 ? (plan.sourceWidth + '×' + plan.sourceHeight + ' (' + plan.sourceTierHeight + 'p)') : 'Aguardando vídeo',
+              outputText: plan.outputWidth > 0 ? (plan.outputWidth + '×' + plan.outputHeight + ' (' + plan.outputTierHeight + 'p)') : '-',
+              nativeText: nativeList,
+              methodText: plan.methodLabel || 'nativa',
+              backendText: caps.corsBlocked ? 'Bloqueado (CORS)' : (caps.backend === 'webgl2' ? 'WebGL2 GPU' : caps.backend === 'canvas2d' ? 'Canvas 2D' : 'Inativo'),
+              framesProcessed: caps.framesProcessed || 0,
+              lastDrawMs: caps.lastDrawMs || 0,
+              corsBlocked: Boolean(caps.corsBlocked),
+            };
+          };
+
           return {
             RESOLUTION_OPTIONS,
             getState,
             getPlan: () => currentPlan || VideoUpscaler.buildOutputPlan(video, activeHls, getState(), VideoPerformanceMonitor.getThrottleLevel(), engine.getCapabilities()),
             getCapabilities: () => engine.getCapabilities(),
             getPerfStats: () => VideoPerformanceMonitor.getStats(),
+            getDiagnosticReport,
             getSummaryLabel,
             getOptionDescriptor,
             setHlsInstance,
@@ -209,6 +283,7 @@ export function buildVideoQualityManagerScript(): string {
             drawSingleFrame,
             stopLoop: () => engine.stopLoop(),
             updateSettings,
+            cycleCompareMode,
             applyExternalResolution,
             dispose: () => engine.dispose(),
           };

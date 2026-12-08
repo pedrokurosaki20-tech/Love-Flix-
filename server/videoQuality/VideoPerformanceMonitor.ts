@@ -1,14 +1,15 @@
 export function buildVideoPerformanceMonitorScript(): string {
   return `
       const VideoPerformanceMonitor = (function() {
-        const WINDOW_SIZE = 24;
+        const WINDOW_SIZE = 30;
         let frameTimesMs = [];
         let drawDurationsMs = [];
         let lastFrameTs = 0;
-        let throttleLevel = 0; // 0 = nominal, 1 = light reduction, 2 = strong reduction, 3 = resolution-only bypass
+        let throttleLevel = 0; // 0 = nominal full quality, 1 = lighter clarity radius, 2 = fast sharpening (never silently disables enhancement)
         let lastAdjustTs = 0;
         let avgFps = 0;
         let avgDrawMs = 0;
+        let totalFramesRecorded = 0;
 
         const avgOf = (arr) => {
           if (!arr.length) return 0;
@@ -25,9 +26,10 @@ export function buildVideoPerformanceMonitorScript(): string {
           },
           recordFrame(drawMs, perfMode) {
             const now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+            totalFramesRecorded += 1;
             if (lastFrameTs > 0) {
               const delta = now - lastFrameTs;
-              if (delta > 4 && delta < 300) {
+              if (delta > 4 && delta < 350) {
                 frameTimesMs.push(delta);
                 if (frameTimesMs.length > WINDOW_SIZE) frameTimesMs.shift();
               }
@@ -47,26 +49,28 @@ export function buildVideoPerformanceMonitorScript(): string {
               avgDrawMs = avgOf(drawDurationsMs);
             }
 
-            if (frameTimesMs.length < 12 || now - lastAdjustTs < 1800) {
+            // Warmup grace so shader compile / initial seek does not trigger throttling
+            if (totalFramesRecorded < 28 || frameTimesMs.length < 18 || now - lastAdjustTs < 2600) {
               return throttleLevel;
             }
 
             const isBalanced = perfMode === 'balanced';
-            const drawBudgetMs = isBalanced ? 9.5 : 15.5;
-            const fpsFloor = isBalanced ? 23 : 19;
+            const drawBudgetMs = isBalanced ? 18.0 : 28.0;
+            const fpsFloor = isBalanced ? 16 : 14;
 
             const overloaded =
-              (avgDrawMs > drawBudgetMs * 1.15) ||
+              (avgDrawMs > drawBudgetMs) ||
               (avgFps > 0 && avgFps < fpsFloor);
 
             const hasHeadroom =
-              avgDrawMs < drawBudgetMs * 0.62 &&
-              (avgFps === 0 || avgFps >= fpsFloor + 4);
+              avgDrawMs < drawBudgetMs * 0.65 &&
+              (avgFps === 0 || avgFps >= fpsFloor + 5);
 
-            if (overloaded && throttleLevel < 3) {
+            // Cap at level 2 so enhancement/upscaling NEVER silently shuts off behind the user's back
+            if (overloaded && throttleLevel < 2) {
               throttleLevel += 1;
               lastAdjustTs = now;
-            } else if (hasHeadroom && throttleLevel > 0 && now - lastAdjustTs > 5000) {
+            } else if (hasHeadroom && throttleLevel > 0 && now - lastAdjustTs > 4500) {
               throttleLevel -= 1;
               lastAdjustTs = now;
             }
@@ -78,6 +82,7 @@ export function buildVideoPerformanceMonitorScript(): string {
           setManualReset() {
             throttleLevel = 0;
             lastAdjustTs = 0;
+            totalFramesRecorded = 0;
             this.reset();
           },
           getStats() {
@@ -85,6 +90,7 @@ export function buildVideoPerformanceMonitorScript(): string {
               avgFps,
               avgDrawMs: Number(avgDrawMs.toFixed(1)),
               throttleLevel,
+              totalFramesRecorded,
             };
           },
         };

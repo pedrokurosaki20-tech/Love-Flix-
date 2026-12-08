@@ -232,6 +232,7 @@ export function buildVideoUpscalerScript(): string {
             return {
               active: false,
               mode: 'waiting-metadata',
+              methodLabel: 'aguardando',
               sourceWidth: 0,
               sourceHeight: 0,
               sourceTierHeight: 0,
@@ -256,6 +257,7 @@ export function buildVideoUpscalerScript(): string {
             return {
               active: false,
               mode: 'fallback-source',
+              methodLabel: 'bloqueada (CORS)',
               sourceWidth: natW,
               sourceHeight: natH,
               sourceTierHeight: srcTier,
@@ -267,7 +269,7 @@ export function buildVideoUpscalerScript(): string {
               isDownscaledOutput: false,
               requestedFulfilled: state.resolution === 'auto' || state.resolution === 'original' || srcTier === parseInt(state.resolution, 10),
               reasonCode: 'cors_blocked',
-              noticeText: 'Origem sem acesso CORS para processamento GPU; usando qualidade original da fonte (' + srcTier + 'p Nativa)',
+              noticeText: 'Fonte externa sem permissão CORS para leitura de quadros WebGL; mantendo vídeo original (' + srcTier + 'p Nativa)',
               downscale: 0,
               upscaleRatio: 1,
               interpolation: 'passthrough',
@@ -279,6 +281,7 @@ export function buildVideoUpscalerScript(): string {
             return {
               active: false,
               mode: 'passthrough-pip',
+              methodLabel: 'nativa (PiP)',
               sourceWidth: natW,
               sourceHeight: natH,
               sourceTierHeight: srcTier,
@@ -298,7 +301,30 @@ export function buildVideoUpscalerScript(): string {
             };
           }
 
-          const env = assessEnvironment();
+          if (state.compareMode === 'original') {
+            return {
+              active: false,
+              mode: 'ab-original',
+              methodLabel: 'original (A/B)',
+              sourceWidth: natW,
+              sourceHeight: natH,
+              sourceTierHeight: srcTier,
+              outputWidth: natW,
+              outputHeight: natH,
+              outputTierHeight: srcTier,
+              isNativeOutput: true,
+              isUpscaledOutput: false,
+              isDownscaledOutput: false,
+              requestedFulfilled: true,
+              reasonCode: 'ab_original',
+              noticeText: 'Comparação A/B: vídeo original sem filtros (' + natW + '×' + natH + ')',
+              downscale: 0,
+              upscaleRatio: 1,
+              interpolation: 'passthrough',
+              sourceInfo,
+            };
+          }
+
           let targetW = natW;
           let targetH = natH;
           let isUpscaleDesired = false;
@@ -327,14 +353,10 @@ export function buildVideoUpscalerScript(): string {
               isDownscaleDesired = true;
               noticeText = 'Automática · 1080p (Ajustada da fonte ' + natH + 'p)';
             } else if (state.upscalingEnabled && natH < 980) {
-              const autoCapH = state.performanceMode === 'balanced' && env.isMobile ? Math.min(900, Math.max(720, env.viewportH)) : 1080;
-              const desiredH = Math.min(MAX_OUTPUT_H, Math.max(natH, autoCapH));
-              if (desiredH > natH + 40 && throttleLevel < 3) {
-                const upBox = clampTo1080pBox(natW, natH, MAX_OUTPUT_W, desiredH);
-                targetW = upBox.outW;
-                targetH = upBox.outH;
-                isUpscaleDesired = targetH > natH + 4;
-              }
+              const upBox = clampTo1080pBox(natW, natH, MAX_OUTPUT_W, MAX_OUTPUT_H);
+              targetW = upBox.outW;
+              targetH = upBox.outH;
+              isUpscaleDesired = targetH > natH + 4;
             }
           } else {
             const desiredH = Math.min(MAX_OUTPUT_H, parseInt(state.resolution, 10) || 1080);
@@ -349,21 +371,12 @@ export function buildVideoUpscalerScript(): string {
               targetW = natW;
               targetH = natH;
             } else {
-              // Requested higher tier than source (e.g. 1080p requested on 720p/480p/360p source)
               if (state.upscalingEnabled) {
-                if (throttleLevel >= 3) {
-                  targetW = natW;
-                  targetH = natH;
-                  requestedFulfilled = false;
-                  reasonCode = 'thermal_bypass';
-                  noticeText = 'GPU reduzida para manter fluidez · reproduzindo em ' + srcTier + 'p Nativa';
-                } else {
-                  const upBox = clampTo1080pBox(natW, natH, desiredW, desiredH);
-                  targetW = upBox.outW;
-                  targetH = upBox.outH;
-                  isUpscaleDesired = targetH > natH + 4;
-                  reasonCode = 'upscaled';
-                }
+                const upBox = clampTo1080pBox(natW, natH, desiredW, desiredH);
+                targetW = upBox.outW;
+                targetH = upBox.outH;
+                isUpscaleDesired = targetH > natH + 4;
+                reasonCode = 'upscaled';
               } else {
                 targetW = natW;
                 targetH = natH;
@@ -374,33 +387,32 @@ export function buildVideoUpscalerScript(): string {
             }
           }
 
-          if (throttleLevel >= 3) {
-            targetW = natW;
-            targetH = natH;
-            isUpscaleDesired = false;
-            isDownscaleDesired = false;
-            if (reasonCode === 'ok' || reasonCode === 'upscaled') {
-              reasonCode = 'thermal_bypass';
-              noticeText = 'Desempenho priorizado · ' + srcTier + 'p Nativa (GPU em repouso)';
-            }
-          }
-
           const outTierH = normalizeHeightToTier(targetH);
           const isNativeOutput = !isUpscaleDesired && !isDownscaleDesired && targetW === natW && targetH === natH;
           const isUpscaledOutput = isUpscaleDesired && targetH > natH;
           const isDownscaledOutput = isDownscaleDesired && targetH < natH;
-          const hasSharpOrDenoise = Boolean(state.enhancementEnabled && (state.sharpeningLevel > 0 || state.denoiseEnabled) && throttleLevel < 3);
+          const hasFilterWork = Boolean(
+            state.enhancementEnabled &&
+            (state.sharpeningLevel > 0 || state.contrastLevel > 0 || state.denoiseEnabled)
+          );
 
-          // Activate canvas pipeline whenever resolution differs from decoded source (upscale/downscale)
-          // OR whenever image enhancement (sharpening/denoise) is enabled and not thermal-bypassed.
-          const needCanvas = isUpscaledOutput || isDownscaledOutput || hasSharpOrDenoise;
+          const needCanvas = isUpscaledOutput || isDownscaledOutput || hasFilterWork || state.compareMode === 'split';
+
+          let methodLabel = 'nativa';
+          if (isUpscaledOutput) {
+            methodLabel = hasFilterWork ? 'upscaling + filtros GPU' : 'upscaling bicúbico GPU';
+          } else if (isDownscaledOutput) {
+            methodLabel = hasFilterWork ? 'redimensionado + filtros GPU' : 'redimensionado GPU';
+          } else if (hasFilterWork) {
+            methodLabel = 'nativa + filtros GPU';
+          }
 
           if (!noticeText) {
             if (isUpscaledOutput) {
               noticeText = outTierH + 'p (Upscaling de ' + srcTier + 'p)';
             } else if (isDownscaledOutput) {
               noticeText = outTierH + 'p (Redimensionado de ' + srcTier + 'p)';
-            } else if (hasSharpOrDenoise) {
+            } else if (hasFilterWork) {
               noticeText = srcTier + 'p (Nativa + Aprimoramento)';
             } else {
               noticeText = srcTier + 'p (Nativa)';
@@ -414,10 +426,10 @@ export function buildVideoUpscalerScript(): string {
               mode = 'downscaled';
               interpolation = 'area-downscale';
             } else if (isUpscaledOutput) {
-              mode = hasSharpOrDenoise ? 'upscaled-enhanced' : 'upscaled-clean';
-              interpolation = state.enhancementEnabled ? 'catmull-rom-bicubic' : 'bicubic-clean';
+              mode = hasFilterWork ? 'upscaled-enhanced' : 'upscaled-clean';
+              interpolation = 'catmull-rom-bicubic';
             } else {
-              mode = 'native-enhanced';
+              mode = hasFilterWork ? 'native-enhanced' : 'split-preview';
               interpolation = 'catmull-rom-bicubic';
             }
           }
@@ -425,6 +437,7 @@ export function buildVideoUpscalerScript(): string {
           return {
             active: needCanvas,
             mode,
+            methodLabel,
             sourceWidth: natW,
             sourceHeight: natH,
             sourceTierHeight: srcTier,

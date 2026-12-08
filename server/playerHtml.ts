@@ -173,6 +173,8 @@ export function renderDirectVideoHtml(
       touch-action: none;
     }
     video {
+      position: relative;
+      z-index: 1;
       width: 100%;
       height: 100%;
       object-fit: contain;
@@ -1075,6 +1077,115 @@ export function renderDirectVideoHtml(
       line-height: 1.38;
       color: rgba(255, 255, 255, 0.78);
     }
+    .status-banner.warn {
+      background: rgba(229, 9, 20, 0.14);
+      border-color: rgba(255, 80, 90, 0.38);
+      color: #FECACA;
+    }
+    .ab-btn {
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(18, 12, 14, 0.68);
+      color: rgba(255, 255, 255, 0.88);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.03em;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .ab-btn:hover {
+      background: rgba(255, 255, 255, 0.14);
+    }
+    .ab-btn.mode-original {
+      background: rgba(255, 255, 255, 0.18);
+      border-color: rgba(255, 255, 255, 0.5);
+      color: #ffffff;
+    }
+    .ab-btn.mode-split {
+      background: rgba(229, 9, 20, 0.28);
+      border-color: rgba(255, 70, 85, 0.72);
+      color: #ffffff;
+    }
+    .ab-seg-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 5px;
+      padding-top: 2px;
+    }
+    .ab-seg-btn {
+      padding: 7px 6px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.04);
+      color: rgba(255, 255, 255, 0.76);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 800;
+      cursor: pointer;
+      text-align: center;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .ab-seg-btn.selected {
+      background: linear-gradient(90deg, rgba(229, 9, 20, 0.34) 0%, rgba(120, 10, 18, 0.22) 100%);
+      border-color: rgba(229, 9, 20, 0.72);
+      color: #ffffff;
+    }
+    .diag-card {
+      margin-top: 4px;
+      padding: 9px 11px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .diag-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      line-height: 1.3;
+    }
+    .diag-k {
+      color: rgba(255, 255, 255, 0.58);
+      font-weight: 600;
+    }
+    .diag-v {
+      color: rgba(255, 255, 255, 0.94);
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+    }
+    .compare-corner-tag {
+      position: absolute;
+      top: max(54px, calc(env(safe-area-inset-top) + 46px));
+      z-index: 5;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: rgba(12, 10, 12, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      color: #ffffff;
+      font-size: 10.5px;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+      pointer-events: none;
+      display: none;
+    }
+    .compare-corner-tag.left { left: 16px; }
+    .compare-corner-tag.right {
+      right: 16px;
+      border-color: rgba(229, 9, 20, 0.62);
+      background: rgba(64, 8, 12, 0.82);
+    }
+    .compare-corner-tag.show { display: block; }
 
     /* Info card */
     .info-card {
@@ -1175,6 +1286,7 @@ export function renderDirectVideoHtml(
   <div id="stage" class="stage">
     <video id="v" autoplay playsinline webkit-playsinline preload="auto"></video>
     <canvas id="renderCanvas" class="render-canvas" aria-hidden="true"></canvas>
+    ${qualityEcosystemEnabled ? '<div id="splitCornerLeft" class="compare-corner-tag left">ORIGINAL</div><div id="splitCornerRight" class="compare-corner-tag right">APRIMORADA</div>' : ''}
     <div id="subtitleLayer" class="subtitle-layer" aria-live="polite"></div>
 
     <div id="spinner" class="spinner-wrap">
@@ -1244,6 +1356,7 @@ export function renderDirectVideoHtml(
           <div class="action-group">
             <button id="rew10Btn" type="button" class="icon-btn" aria-label="Voltar 10 segundos" title="Voltar 10s"></button>
             <button id="fwd10Btn" type="button" class="icon-btn" aria-label="Avançar 10 segundos" title="Avançar 10s"></button>
+            ${qualityEcosystemEnabled ? '<button id="compareAbBtn" type="button" class="ab-btn" aria-label="Comparar Original vs Aprimorada (A/B)" title="Comparação A/B">A/B</button>' : ''}
             <div id="settingsTriggerWrap" class="settings-trigger-wrap">
               <div class="settings-tooltip">Configurações</div>
               <button id="settingsBtn" type="button" class="settings-btn" aria-label="Configurações" title="Configurações"></button>
@@ -1294,6 +1407,9 @@ export function renderDirectVideoHtml(
       const scrubberThumb = document.getElementById('scrubberThumb');
       const rew10Btn = document.getElementById('rew10Btn');
       const fwd10Btn = document.getElementById('fwd10Btn');
+      const compareAbBtn = document.getElementById('compareAbBtn');
+      const splitCornerLeft = document.getElementById('splitCornerLeft');
+      const splitCornerRight = document.getElementById('splitCornerRight');
       const settingsTriggerWrap = document.getElementById('settingsTriggerWrap');
       const settingsBtn = document.getElementById('settingsBtn');
       const fillToggleBtn = document.getElementById('fillToggleBtn');
@@ -2105,21 +2221,28 @@ ${qualityEcosystemEnabled ? `
           lastEffectiveOutH = (plan && plan.outputHeight) || (video.videoHeight || 0);
           renderActiveSubtitleCues();
         },
-        onStateChanged(_state, plan) {
+        onStateChanged(st, plan) {
           lastEffectiveOutH = (plan && plan.outputHeight) || (video.videoHeight || 0);
+          if (typeof updateCompareAbUi === 'function') updateCompareAbUi();
           if (!settingsOpen) return;
           if (settingsView === 'main' || settingsView === 'quality' || settingsView === 'info') {
             renderSettingsBody();
           } else if (settingsView === 'enhancement') {
+            const diag = qualityManager.getDiagnosticReport();
+            const elSrc = document.getElementById('enhDiagSrc');
+            const elOut = document.getElementById('enhDiagOut');
+            const elNat = document.getElementById('enhDiagNat');
+            const elMet = document.getElementById('enhDiagMethod');
+            const elEng = document.getElementById('enhDiagEngine');
             const statusEl = document.getElementById('enhancementStatusBanner');
+            if (elSrc) elSrc.textContent = diag.sourceText;
+            if (elOut) elOut.textContent = diag.outputText;
+            if (elNat) elNat.textContent = diag.nativeText;
+            if (elMet) elMet.textContent = diag.methodText;
+            if (elEng) elEng.textContent = diag.backendText + ' · ' + diag.framesProcessed + ' qdr (' + diag.lastDrawMs + 'ms)';
             if (statusEl && plan) {
-              const caps = qualityManager.getCapabilities();
-              const backendText = caps.backend === 'webgl2'
-                ? 'GPU WebGL2 ativa'
-                : caps.backend === 'canvas2d'
-                  ? 'Fallback 2D ativo'
-                  : 'Modo fonte nativa';
-              statusEl.textContent = (plan.noticeText || '') + ' · ' + backendText + (caps.webGpuAvailable ? ' (WebGPU suportada)' : '');
+              statusEl.className = 'status-banner' + (diag.corsBlocked ? ' warn' : '');
+              statusEl.textContent = (plan.noticeText || '') + ' · ' + diag.backendText + (diag.framesProcessed > 0 ? (' (' + diag.framesProcessed + ' quadros)') : '');
             }
           }
         },
@@ -2224,6 +2347,30 @@ ${qualityEcosystemEnabled ? `
         return inFs ? 'Tela cheia' : 'Tela normal';
       };
 
+      const updateCompareAbUi = () => {
+        if (!qualityManager) return;
+        const st = qualityManager.getState();
+        const mode = st.compareMode || 'enhanced';
+        if (compareAbBtn) {
+          compareAbBtn.classList.remove('mode-original', 'mode-split');
+          if (mode === 'original') {
+            compareAbBtn.classList.add('mode-original');
+            compareAbBtn.textContent = 'Orig.';
+            compareAbBtn.title = 'Comparação A/B: Mostrando Original (clique para Dividida)';
+          } else if (mode === 'split') {
+            compareAbBtn.classList.add('mode-split');
+            compareAbBtn.textContent = 'A | B';
+            compareAbBtn.title = 'Comparação A/B: Dividida (clique para Aprimorada)';
+          } else {
+            compareAbBtn.textContent = 'A/B';
+            compareAbBtn.title = 'Comparação A/B: Aprimorada ativa (clique para comparar)';
+          }
+        }
+        const showSplitTags = mode === 'split' && renderCanvas.classList.contains('active');
+        if (splitCornerLeft) splitCornerLeft.classList.toggle('show', showSplitTags);
+        if (splitCornerRight) splitCornerRight.classList.toggle('show', showSplitTags);
+      };
+
       const updateControlIcons = () => {
         const paused = Boolean(video.paused && !gatePaused);
         centerPlayBtn.innerHTML = ICON_PLAY_LG;
@@ -2237,6 +2384,7 @@ ${qualityEcosystemEnabled ? `
         topFsBtn.innerHTML = fsSvg;
         fsToggleBtn.innerHTML = fsSvg;
         pipBtn.classList.toggle('active', Boolean(document.pictureInPictureElement));
+        updateCompareAbUi();
       };
 
       const updateTimelineUI = () => {
@@ -2427,11 +2575,32 @@ ${qualityEcosystemEnabled ? `
             panelBody.appendChild(row);
           });
 
+          const diag = qualityManager.getDiagnosticReport();
+          const diagBox = document.createElement('div');
+          diagBox.className = 'diag-card';
+          const mkDiagRow = (k, v) => {
+            const r = document.createElement('div');
+            r.className = 'diag-row';
+            const kEl = document.createElement('span');
+            kEl.className = 'diag-k';
+            kEl.textContent = k;
+            const vEl = document.createElement('span');
+            vEl.className = 'diag-v';
+            vEl.textContent = v;
+            r.appendChild(kEl);
+            r.appendChild(vEl);
+            return r;
+          };
+          diagBox.appendChild(mkDiagRow('Fonte original', diag.sourceText));
+          diagBox.appendChild(mkDiagRow('Saída processada', diag.outputText));
+          diagBox.appendChild(mkDiagRow('Resoluções nativas', diag.nativeText));
+          diagBox.appendChild(mkDiagRow('Método', diag.methodText));
+          panelBody.appendChild(diagBox);
+
           if (plan && plan.noticeText) {
             const banner = document.createElement('div');
-            banner.className = 'status-banner';
-            const srcLabel = plan.sourceTierHeight > 0 ? ('Fonte detectada: ' + plan.sourceTierHeight + 'p · ') : '';
-            banner.textContent = srcLabel + plan.noticeText;
+            banner.className = 'status-banner' + (diag.corsBlocked ? ' warn' : '');
+            banner.textContent = plan.noticeText;
             panelBody.appendChild(banner);
           }
 
@@ -2439,7 +2608,7 @@ ${qualityEcosystemEnabled ? `
           jumpBtn.type = 'button';
           jumpBtn.className = 'menu-row';
           jumpBtn.style.marginTop = '4px';
-          jumpBtn.innerHTML = '<span class="menu-row-left"><span class="menu-row-icon">' + ICON_GEAR + '</span><span class="menu-row-label">Aprimoramento, Upscaling e Nitidez</span></span><span class="menu-row-right"><span>' + getCurrentEnhancementText() + '</span>' + ICON_CHEVRON_RIGHT + '</span>';
+          jumpBtn.innerHTML = '<span class="menu-row-left"><span class="menu-row-icon">' + ICON_GEAR + '</span><span class="menu-row-label">Aprimoramento, Nitidez e A/B</span></span><span class="menu-row-right"><span>' + getCurrentEnhancementText() + '</span>' + ICON_CHEVRON_RIGHT + '</span>';
           jumpBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
             openSettingsView('enhancement');
@@ -2455,7 +2624,34 @@ ${qualityEcosystemEnabled ? `
 
           const st = qualityManager.getState();
           const plan = qualityManager.getPlan();
-          const caps = qualityManager.getCapabilities();
+          const diag = qualityManager.getDiagnosticReport();
+
+          const abCard = document.createElement('div');
+          abCard.className = 'slider-card';
+          const abTitle = document.createElement('div');
+          abTitle.className = 'slider-head';
+          abTitle.textContent = 'Comparação ao vivo (A/B)';
+          const abGrid = document.createElement('div');
+          abGrid.className = 'ab-seg-grid';
+          [
+            { id: 'enhanced', label: 'Aprimorada' },
+            { id: 'split', label: 'Dividida A/B' },
+            { id: 'original', label: 'Original' },
+          ].forEach((cmp) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'ab-seg-btn' + (st.compareMode === cmp.id ? ' selected' : '');
+            b.textContent = cmp.label;
+            b.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              qualityManager.updateSettings({ compareMode: cmp.id }, false, false);
+              renderSettingsBody();
+            });
+            abGrid.appendChild(b);
+          });
+          abCard.appendChild(abTitle);
+          abCard.appendChild(abGrid);
+          panelBody.appendChild(abCard);
 
           const createToggleRow = (title, sub, isOn, onToggle) => {
             const btn = document.createElement('button');
@@ -2489,7 +2685,7 @@ ${qualityEcosystemEnabled ? `
           panelBody.appendChild(
             createToggleRow(
               'Aprimoramento de imagem',
-              'Restaura nitidez, bordas e microcontraste em tempo real',
+              'Shaders WebGL2 em tempo real de nitidez, contraste e ruído',
               st.enhancementEnabled,
               () => qualityManager.updateSettings({ enhancementEnabled: !st.enhancementEnabled }, true, false)
             )
@@ -2498,49 +2694,71 @@ ${qualityEcosystemEnabled ? `
           panelBody.appendChild(
             createToggleRow(
               'Upscaling até 1080p',
-              'Ampliação bicúbica Catmull-Rom quando a fonte for inferior a 1080p',
+              'Interpolação bicúbica Catmull-Rom para fontes abaixo de 1080p',
               st.upscalingEnabled,
               () => qualityManager.updateSettings({ upscalingEnabled: !st.upscalingEnabled }, true, false)
             )
           );
 
-          const sliderCard = document.createElement('div');
-          sliderCard.className = 'slider-card';
-          const sHead = document.createElement('div');
-          sHead.className = 'slider-head';
-          const sLbl = document.createElement('span');
-          sLbl.textContent = 'Nitidez (Sharpening)';
-          const sVal = document.createElement('span');
-          sVal.id = 'sharpValueLabel';
-          sVal.className = 'slider-val';
-          sVal.textContent = st.enhancementEnabled ? (st.sharpeningLevel + '%') : 'Desativada';
-          sHead.appendChild(sLbl);
-          sHead.appendChild(sVal);
+          const makeSliderCard = (label, valId, currentVal, disabled, onInputVal) => {
+            const card = document.createElement('div');
+            card.className = 'slider-card';
+            const sHead = document.createElement('div');
+            sHead.className = 'slider-head';
+            const sLbl = document.createElement('span');
+            sLbl.textContent = label;
+            const sVal = document.createElement('span');
+            sVal.id = valId;
+            sVal.className = 'slider-val';
+            sVal.textContent = disabled ? 'Desativada' : (currentVal + '%');
+            sHead.appendChild(sLbl);
+            sHead.appendChild(sVal);
 
-          const rangeInput = document.createElement('input');
-          rangeInput.type = 'range';
-          rangeInput.className = 'sharp-range';
-          rangeInput.min = '0';
-          rangeInput.max = '100';
-          rangeInput.step = '2';
-          rangeInput.value = String(st.sharpeningLevel);
-          rangeInput.disabled = !st.enhancementEnabled;
-          rangeInput.addEventListener('click', (ev) => ev.stopPropagation());
-          rangeInput.addEventListener('input', (ev) => {
-            ev.stopPropagation();
-            const val = Number(rangeInput.value);
-            sVal.textContent = val + '%';
-            qualityManager.updateSettings({ sharpeningLevel: val }, false, false);
-          });
+            const rangeInput = document.createElement('input');
+            rangeInput.type = 'range';
+            rangeInput.className = 'sharp-range';
+            rangeInput.min = '0';
+            rangeInput.max = '100';
+            rangeInput.step = '2';
+            rangeInput.value = String(currentVal);
+            rangeInput.disabled = disabled;
+            rangeInput.addEventListener('click', (ev) => ev.stopPropagation());
+            rangeInput.addEventListener('input', (ev) => {
+              ev.stopPropagation();
+              const val = Number(rangeInput.value);
+              sVal.textContent = val + '%';
+              onInputVal(val);
+            });
 
-          sliderCard.appendChild(sHead);
-          sliderCard.appendChild(rangeInput);
-          panelBody.appendChild(sliderCard);
+            card.appendChild(sHead);
+            card.appendChild(rangeInput);
+            return card;
+          };
+
+          panelBody.appendChild(
+            makeSliderCard(
+              'Nitidez (Sharpening)',
+              'sharpValueLabel',
+              st.sharpeningLevel,
+              !st.enhancementEnabled,
+              (val) => qualityManager.updateSettings({ sharpeningLevel: val }, false, false)
+            )
+          );
+
+          panelBody.appendChild(
+            makeSliderCard(
+              'Contraste e definição',
+              'contrastValueLabel',
+              st.contrastLevel,
+              !st.enhancementEnabled,
+              (val) => qualityManager.updateSettings({ contrastLevel: val }, false, false)
+            )
+          );
 
           panelBody.appendChild(
             createToggleRow(
               'Redução de ruído',
-              'Filtro bilateral anti-blocos de compressão sem apagar texturas',
+              'Filtro bilateral preservando bordas e contornos',
               st.denoiseEnabled,
               () => qualityManager.updateSettings({ denoiseEnabled: !st.denoiseEnabled }, true, false)
             )
@@ -2572,15 +2790,33 @@ ${qualityEcosystemEnabled ? `
           modeCard.appendChild(modeGrid);
           panelBody.appendChild(modeCard);
 
+          const enhDiag = document.createElement('div');
+          enhDiag.className = 'diag-card';
+          const mkEnhRow = (k, valId, v) => {
+            const r = document.createElement('div');
+            r.className = 'diag-row';
+            const kEl = document.createElement('span');
+            kEl.className = 'diag-k';
+            kEl.textContent = k;
+            const vEl = document.createElement('span');
+            vEl.id = valId;
+            vEl.className = 'diag-v';
+            vEl.textContent = v;
+            r.appendChild(kEl);
+            r.appendChild(vEl);
+            return r;
+          };
+          enhDiag.appendChild(mkEnhRow('Fonte original', 'enhDiagSrc', diag.sourceText));
+          enhDiag.appendChild(mkEnhRow('Saída processada', 'enhDiagOut', diag.outputText));
+          enhDiag.appendChild(mkEnhRow('Nativas na fonte', 'enhDiagNat', diag.nativeText));
+          enhDiag.appendChild(mkEnhRow('Método', 'enhDiagMethod', diag.methodText));
+          enhDiag.appendChild(mkEnhRow('Motor / Quadros', 'enhDiagEngine', diag.backendText + ' · ' + diag.framesProcessed + ' qdr (' + diag.lastDrawMs + 'ms)'));
+          panelBody.appendChild(enhDiag);
+
           const banner = document.createElement('div');
           banner.id = 'enhancementStatusBanner';
-          banner.className = 'status-banner';
-          const backendText = caps.backend === 'webgl2'
-            ? 'GPU WebGL2 ativa'
-            : caps.backend === 'canvas2d'
-              ? 'Fallback 2D ativo'
-              : 'Modo fonte nativa';
-          banner.textContent = (plan && plan.noticeText ? (plan.noticeText + ' · ') : '') + backendText + (caps.webGpuAvailable ? ' (WebGPU suportada)' : '');
+          banner.className = 'status-banner' + (diag.corsBlocked ? ' warn' : '');
+          banner.textContent = (plan && plan.noticeText ? (plan.noticeText + ' · ') : '') + diag.backendText + (diag.framesProcessed > 0 ? (' (' + diag.framesProcessed + ' quadros)') : '');
           panelBody.appendChild(banner);
           return;
         }
@@ -2923,6 +3159,13 @@ ${qualityEcosystemEnabled ? `
       playPauseBtn.addEventListener('click', stopBtnEvent(togglePlayPause));
       rew10Btn.addEventListener('click', stopBtnEvent(() => seekRelative(-10)));
       fwd10Btn.addEventListener('click', stopBtnEvent(() => seekRelative(10)));
+      if (compareAbBtn && qualityManager) {
+        compareAbBtn.addEventListener('click', stopBtnEvent(() => {
+          qualityManager.cycleCompareMode(true);
+          updateCompareAbUi();
+          bumpControls();
+        }));
+      }
       settingsBtn.addEventListener('click', stopBtnEvent(toggleSettingsPanel));
       panelCloseBtn.addEventListener('click', stopBtnEvent(closeSettingsPanel));
       panelBackBtn.addEventListener('click', stopBtnEvent(() => openSettingsView('main')));

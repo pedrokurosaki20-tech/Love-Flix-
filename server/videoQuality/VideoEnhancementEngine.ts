@@ -21,14 +21,14 @@ export function buildVideoEnhancementEngineScript(): string {
           '}',
         ].join('\\n');
 
+        // Pass 1: Catmull-Rom Bicubic Upscaling (or clean downscale) + Edge-Preserving Spatial Denoise
         const FS_PASS1_SRC = [
           '#version 300 es',
           'precision highp float;',
           'uniform sampler2D uTex;',
           'uniform vec2 uSrcSize;',
           'uniform vec2 uDstSize;',
-          'uniform float uDeblock;',
-          'uniform float uSrcSharpen;',
+          'uniform float uDenoise;',
           'uniform float uAntiRing;',
           'uniform float uDownscale;',
           'in vec2 vUv;',
@@ -85,161 +85,108 @@ export function buildVideoEnhancementEngineScript(): string {
           '    fragColor = vec4(clamp(c, 0.0, 1.0), 1.0);',
           '    return;',
           '  }',
-          '  vec3 color = sampleCatmullRom(vUv, uSrcSize, invSrc);',
-          '  if (uDeblock > 0.01 || uSrcSharpen > 0.01) {',
+          '  vec3 color = abs(uDstSize.y - uSrcSize.y) < 1.5',
+          '    ? texture(uTex, vUv).rgb',
+          '    : sampleCatmullRom(vUv, uSrcSize, invSrc);',
+          '  if (uDenoise > 0.01) {',
           '    vec3 sN = texture(uTex, vUv + vec2(0.0, -invSrc.y)).rgb;',
           '    vec3 sS = texture(uTex, vUv + vec2(0.0, invSrc.y)).rgb;',
           '    vec3 sW = texture(uTex, vUv + vec2(-invSrc.x, 0.0)).rgb;',
           '    vec3 sE = texture(uTex, vUv + vec2(invSrc.x, 0.0)).rgb;',
-          '    float lC = getLuma(color);',
           '    float lN = getLuma(sN);',
           '    float lS = getLuma(sS);',
           '    float lW = getLuma(sW);',
           '    float lE = getLuma(sE);',
-          '    if (uDeblock > 0.01) {',
-          '      float gLen = length(vec2(lE - lW, lS - lN));',
-          '      float flatness = 1.0 - smoothstep(0.008, 0.036, gLen);',
-          '      if (flatness > 0.01) {',
-          '        vec3 dN = sN - color;',
-          '        vec3 dS = sS - color;',
-          '        vec3 dW = sW - color;',
-          '        vec3 dE = sE - color;',
-          '        float wN = exp(-dot(dN, dN) * 1400.0);',
-          '        float wS = exp(-dot(dS, dS) * 1400.0);',
-          '        float wW = exp(-dot(dW, dW) * 1400.0);',
-          '        float wE = exp(-dot(dE, dE) * 1400.0);',
-          '        float wSum = 1.0 + wN + wS + wW + wE;',
-          '        vec3 bilat = (color + sN * wN + sS * wS + sW * wW + sE * wE) / wSum;',
-          '        color = mix(color, bilat, uDeblock * flatness);',
-          '        lC = getLuma(color);',
-          '      }',
-          '    }',
-          '    if (uSrcSharpen > 0.01) {',
-          '      float lNW = getLuma(texture(uTex, vUv + vec2(-invSrc.x, -invSrc.y)).rgb);',
-          '      float lNE = getLuma(texture(uTex, vUv + vec2(invSrc.x, -invSrc.y)).rgb);',
-          '      float lSW = getLuma(texture(uTex, vUv + vec2(-invSrc.x, invSrc.y)).rgb);',
-          '      float lSE = getLuma(texture(uTex, vUv + vec2(invSrc.x, invSrc.y)).rgb);',
-          '      float srcAvg = ((lN + lS + lW + lE) * 2.0 + (lNW + lNE + lSW + lSE)) / 12.0;',
-          '      float diff = lC - srcAvg;',
-          '      float detailGate = smoothstep(0.002, 0.022, abs(diff));',
-          '      float lMin = min(lC, min(min(min(lN, lS), min(lW, lE)), min(min(lNW, lNE), min(lSW, lSE))));',
-          '      float lMax = max(lC, max(max(max(lN, lS), max(lW, lE)), max(max(lNW, lNE), max(lSW, lSE))));',
-          '      float pad = 0.08 * uSrcSharpen;',
-          '      float targetL = clamp(lC + diff * (1.35 * uSrcSharpen * detailGate), max(0.0, lMin - pad), min(1.0, lMax + pad));',
-          '      float delta = targetL - lC;',
-          '      vec3 addC = clamp(color + vec3(delta), 0.0, 1.0);',
-          '      float sc = clamp(targetL / max(lC, 0.02), 0.60, 1.50);',
-          '      color = mix(addC, clamp(color * sc, 0.0, 1.0), smoothstep(0.03, 0.12, lC));',
+          '    float grad = length(vec2(lE - lW, lS - lN));',
+          '    float flatMask = 1.0 - smoothstep(0.018, 0.075, grad);',
+          '    if (flatMask > 0.01) {',
+          '      vec3 dN = sN - color;',
+          '      vec3 dS = sS - color;',
+          '      vec3 dW = sW - color;',
+          '      vec3 dE = sE - color;',
+          '      float wN = exp(-dot(dN, dN) * 280.0);',
+          '      float wS = exp(-dot(dS, dS) * 280.0);',
+          '      float wW = exp(-dot(dW, dW) * 280.0);',
+          '      float wE = exp(-dot(dE, dE) * 280.0);',
+          '      float wSum = 1.0 + wN + wS + wW + wE;',
+          '      vec3 bilat = (color + sN * wN + sS * wS + sW * wW + sE * wE) / wSum;',
+          '      color = mix(color, bilat, clamp(uDenoise, 0.0, 1.0) * flatMask);',
           '    }',
           '  }',
           '  fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);',
           '}',
         ].join('\\n');
 
+        // Pass 2: Multi-Scale Unsharp Mask Convolution + Moderate Contrast/Definition + Honest Live Split Divider
         const FS_PASS2_SRC = [
           '#version 300 es',
           'precision highp float;',
           'uniform sampler2D uTex;',
+          'uniform sampler2D uRawTex;',
           'uniform vec2 uSrcSize;',
           'uniform vec2 uDstSize;',
-          'uniform float uEdgeTighten;',
-          'uniform float uFineSharp;',
+          'uniform float uSharp;',
           'uniform float uMedClarity;',
-          'uniform float uPolish;',
+          'uniform float uContrast;',
+          'uniform float uSplitPos;',
           'in vec2 vUv;',
           'out vec4 fragColor;',
           'float getLuma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }',
-          'vec2 tightenStep(vec2 uv, vec2 stepBase, vec2 srcPx, float strength) {',
-          '  float lC0 = getLuma(texture(uTex, uv).rgb);',
-          '  float lN0 = getLuma(texture(uTex, uv + vec2(0.0, -srcPx.y)).rgb);',
-          '  float lS0 = getLuma(texture(uTex, uv + vec2(0.0, srcPx.y)).rgb);',
-          '  float lW0 = getLuma(texture(uTex, uv + vec2(-srcPx.x, 0.0)).rgb);',
-          '  float lE0 = getLuma(texture(uTex, uv + vec2(srcPx.x, 0.0)).rgb);',
-          '  float lNW0 = getLuma(texture(uTex, uv + vec2(-srcPx.x, -srcPx.y)).rgb);',
-          '  float lNE0 = getLuma(texture(uTex, uv + vec2(srcPx.x, -srcPx.y)).rgb);',
-          '  float lSW0 = getLuma(texture(uTex, uv + vec2(-srcPx.x, srcPx.y)).rgb);',
-          '  float lSE0 = getLuma(texture(uTex, uv + vec2(srcPx.x, srcPx.y)).rgb);',
-          '  float gx = (lNE0 + 2.0 * lE0 + lSE0) - (lNW0 + 2.0 * lW0 + lSW0);',
-          '  float gy = (lSW0 + 2.0 * lS0 + lSE0) - (lNW0 + 2.0 * lN0 + lNE0);',
-          '  float gMag = length(vec2(gx, gy));',
-          '  float gLen = gMag * 0.25;',
-          '  if (gLen <= 0.008) return uv;',
-          '  vec2 gradDir = vec2(gx, gy) / max(gMag, 1e-4);',
-          '  vec2 probe = gradDir * srcPx;',
-          '  float lPlus = getLuma(texture(uTex, uv + probe).rgb);',
-          '  float lMinus = getLuma(texture(uTex, uv - probe).rgb);',
-          '  if ((lPlus - lC0) * (lC0 - lMinus) <= 0.0) return uv;',
-          '  float d2 = (lPlus + lMinus) - 2.0 * lC0;',
-          '  float mono = clamp(abs(lPlus - lMinus) / (abs(lPlus - lMinus) + abs(d2) + 0.015), 0.0, 1.0);',
-          '  float edgeMask = smoothstep(0.008, 0.065, gLen);',
-          '  float shift = clamp(d2 * 14.0, -1.0, 1.0) * mono * edgeMask * strength;',
-          '  return clamp(uv - gradDir * stepBase * shift, vec2(0.0), vec2(1.0));',
-          '}',
           'void main() {',
           '  vec2 px = 1.0 / max(uDstSize, vec2(1.0));',
-          '  float scaleFactor = clamp(uDstSize.y / max(uSrcSize.y, 1.0), 1.0, 2.5);',
-          '  vec2 srcPx = px * mix(1.0, scaleFactor, 0.82);',
-          '  vec3 baseColor = texture(uTex, vUv).rgb;',
-          '  if (uEdgeTighten <= 0.005 && uFineSharp <= 0.005 && uMedClarity <= 0.005 && uPolish <= 0.005) {',
-          '    fragColor = vec4(baseColor, 1.0);',
+          '  if (uSplitPos >= 0.0 && vUv.x < uSplitPos) {',
+          '    if (abs(vUv.x - uSplitPos) < px.x * 2.0) {',
+          '      fragColor = vec4(0.95, 0.15, 0.22, 1.0);',
+          '      return;',
+          '    }',
+          '    vec2 rawUv = vec2(vUv.x, 1.0 - vUv.y);',
+          '    fragColor = vec4(clamp(texture(uRawTex, rawUv).rgb, 0.0, 1.0), 1.0);',
           '    return;',
           '  }',
-          '  vec2 sampleUv = vUv;',
-          '  if (uEdgeTighten > 0.01) {',
-          '    sampleUv = tightenStep(sampleUv, srcPx * 0.72, srcPx, uEdgeTighten);',
-          '    sampleUv = tightenStep(sampleUv, srcPx * 0.52, srcPx * 0.65, uEdgeTighten * 0.82);',
+          '  if (uSplitPos >= 0.0 && abs(vUv.x - uSplitPos) < px.x * 2.0) {',
+          '    fragColor = vec4(0.95, 0.15, 0.22, 1.0);',
+          '    return;',
           '  }',
-          '  vec3 color = texture(uTex, sampleUv).rgb;',
-          '  float lC = getLuma(color);',
-          '  vec2 rFine = px * mix(1.0, scaleFactor, 0.58);',
-          '  float lN = getLuma(texture(uTex, sampleUv + vec2(0.0, -rFine.y)).rgb);',
-          '  float lS = getLuma(texture(uTex, sampleUv + vec2(0.0, rFine.y)).rgb);',
-          '  float lW = getLuma(texture(uTex, sampleUv + vec2(-rFine.x, 0.0)).rgb);',
-          '  float lE = getLuma(texture(uTex, sampleUv + vec2(rFine.x, 0.0)).rgb);',
-          '  float lNW = getLuma(texture(uTex, sampleUv + vec2(-rFine.x, -rFine.y)).rgb);',
-          '  float lNE = getLuma(texture(uTex, sampleUv + vec2(rFine.x, -rFine.y)).rgb);',
-          '  float lSW = getLuma(texture(uTex, sampleUv + vec2(-rFine.x, rFine.y)).rgb);',
-          '  float lSE = getLuma(texture(uTex, sampleUv + vec2(rFine.x, rFine.y)).rgb);',
-          '  float minL = min(lC, min(min(min(lN, lS), min(lW, lE)), min(min(lNW, lNE), min(lSW, lSE))));',
-          '  float maxL = max(lC, max(max(max(lN, lS), max(lW, lE)), max(max(lNW, lNE), max(lSW, lSE))));',
-          '  float headroom = clamp(min(lC, 1.0 - lC) * 4.5, 0.25, 1.0);',
-          '  float lumaDelta = 0.0;',
-          '  if (uFineSharp > 0.01) {',
-          '    float fineAvg = ((lN + lS + lW + lE) * 2.0 + (lNW + lNE + lSW + lSE)) / 12.0;',
-          '    float rawFine = lC - fineAvg;',
-          '    float fineMask = smoothstep(0.002, 0.018, abs(rawFine));',
-          '    float fineBoost = rawFine * (1.18 * uFineSharp * fineMask * headroom);',
-          '    float finePad = 0.095 * uFineSharp;',
-          '    float fineTarget = clamp(lC + fineBoost, max(0.0, minL - finePad), min(1.0, maxL + finePad));',
-          '    lumaDelta += (fineTarget - lC);',
+          '  vec3 color = texture(uTex, vUv).rgb;',
+          '  float scaleFactor = clamp(uDstSize.y / max(uSrcSize.y, 1.0), 1.0, 2.6);',
+          '  if (uSharp > 0.005 || uMedClarity > 0.005) {',
+          '    float lC = getLuma(color);',
+          '    vec2 r1 = px * clamp(scaleFactor * 0.85, 1.0, 2.1);',
+          '    float lN = getLuma(texture(uTex, vUv + vec2(0.0, -r1.y)).rgb);',
+          '    float lS = getLuma(texture(uTex, vUv + vec2(0.0, r1.y)).rgb);',
+          '    float lW = getLuma(texture(uTex, vUv + vec2(-r1.x, 0.0)).rgb);',
+          '    float lE = getLuma(texture(uTex, vUv + vec2(r1.x, 0.0)).rgb);',
+          '    float lNW = getLuma(texture(uTex, vUv + vec2(-r1.x, -r1.y)).rgb);',
+          '    float lNE = getLuma(texture(uTex, vUv + vec2(r1.x, -r1.y)).rgb);',
+          '    float lSW = getLuma(texture(uTex, vUv + vec2(-r1.x, r1.y)).rgb);',
+          '    float lSE = getLuma(texture(uTex, vUv + vec2(r1.x, r1.y)).rgb);',
+          '    float blurFine = (lC * 4.0 + (lN + lS + lW + lE) * 2.0 + (lNW + lNE + lSW + lSE)) / 16.0;',
+          '    float highFine = lC - blurFine;',
+          '    float fineGate = smoothstep(0.003, 0.020, abs(highFine));',
+          '    float highMed = 0.0;',
+          '    if (uMedClarity > 0.005) {',
+          '      vec2 r2 = px * clamp(scaleFactor * 2.25, 2.2, 4.4);',
+          '      float lM1 = getLuma(texture(uTex, vUv + vec2(-r2.x, -r2.y)).rgb);',
+          '      float lM2 = getLuma(texture(uTex, vUv + vec2(r2.x, -r2.y)).rgb);',
+          '      float lM3 = getLuma(texture(uTex, vUv + vec2(-r2.x, r2.y)).rgb);',
+          '      float lM4 = getLuma(texture(uTex, vUv + vec2(r2.x, r2.y)).rgb);',
+          '      float blurMed = (lC + lM1 + lM2 + lM3 + lM4) * 0.2;',
+          '      highMed = (lC - blurMed) * smoothstep(0.004, 0.025, abs(lC - blurMed));',
+          '    }',
+          '    float rawDelta = highFine * (3.15 * uSharp * fineGate) + highMed * (1.10 * uMedClarity);',
+          '    float delta = (rawDelta * 0.36) / (0.36 + abs(rawDelta));',
+          '    float targetL = clamp(lC + delta, 0.0, 1.0);',
+          '    vec3 addCol = clamp(color + vec3(targetL - lC), 0.0, 1.0);',
+          '    float ratio = clamp(targetL / max(lC, 0.025), 0.35, 2.10);',
+          '    vec3 mulCol = clamp(color * ratio, 0.0, 1.0);',
+          '    color = mix(addCol, mulCol, smoothstep(0.02, 0.11, lC));',
           '  }',
-          '  if (uMedClarity > 0.01) {',
-          '    vec2 m = px * clamp(scaleFactor * 1.55, 2.0, 4.2);',
-          '    float lMC1 = getLuma(texture(uTex, sampleUv + vec2(-m.x, 0.0)).rgb);',
-          '    float lMC2 = getLuma(texture(uTex, sampleUv + vec2(m.x, 0.0)).rgb);',
-          '    float lMC3 = getLuma(texture(uTex, sampleUv + vec2(0.0, -m.y)).rgb);',
-          '    float lMC4 = getLuma(texture(uTex, sampleUv + vec2(0.0, m.y)).rgb);',
-          '    float lMD1 = getLuma(texture(uTex, sampleUv + vec2(-m.x, -m.y) * 0.72).rgb);',
-          '    float lMD2 = getLuma(texture(uTex, sampleUv + vec2(m.x, -m.y) * 0.72).rgb);',
-          '    float lMD3 = getLuma(texture(uTex, sampleUv + vec2(-m.x, m.y) * 0.72).rgb);',
-          '    float lMD4 = getLuma(texture(uTex, sampleUv + vec2(m.x, m.y) * 0.72).rgb);',
-          '    float medAvg = (lMC1 + lMC2 + lMC3 + lMC4 + lMD1 + lMD2 + lMD3 + lMD4) * 0.125;',
-          '    float rawMed = lC - medAvg;',
-          '    float medMask = smoothstep(0.0025, 0.024, abs(rawMed)) * headroom;',
-          '    lumaDelta += clamp(rawMed * uMedClarity * medMask, -0.16, 0.16);',
-          '  }',
-          '  if (abs(lumaDelta) > 1e-4) {',
-          '    vec3 additive = clamp(color + vec3(lumaDelta), 0.0, 1.0);',
-          '    float ratio = clamp((lC + lumaDelta) / max(lC, 0.02), 0.52, 1.62);',
-          '    vec3 scaled = clamp(color * ratio, 0.0, 1.0);',
-          '    color = mix(additive, scaled, smoothstep(0.03, 0.14, lC));',
-          '  }',
-          '  if (uPolish > 0.005) {',
+          '  if (uContrast > 0.005) {',
           '    vec3 sCurve = color * color * (3.0 - 2.0 * color);',
-          '    color = mix(color, sCurve, uPolish);',
+          '    color = mix(color, sCurve, uContrast * 0.42);',
           '    float finalL = getLuma(color);',
-          '    float satScale = 1.0 + (uPolish * 0.85) * (1.0 - abs(finalL * 2.0 - 1.0));',
-          '    color = clamp(vec3(finalL) + (color - vec3(finalL)) * satScale, 0.0, 1.0);',
+          '    float satBoost = 1.0 + (uContrast * 0.20) * (1.0 - abs(finalL * 2.0 - 1.0));',
+          '    color = clamp(vec3(finalL) + (color - vec3(finalL)) * satBoost, 0.0, 1.0);',
           '  }',
           '  fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);',
           '}',
@@ -272,6 +219,9 @@ export function buildVideoEnhancementEngineScript(): string {
           let scheduleHandle = 0;
           let rvfcHandle = 0;
           let hasNewRvfcFrame = false;
+          let framesProcessed = 0;
+          let lastDrawMs = 0;
+          let lastDrawTimestamp = 0;
 
           const probeWebGpuSupport = () => {
             if (webGpuProbed) return;
@@ -439,19 +389,19 @@ export function buildVideoEnhancementEngineScript(): string {
                       uTex: ctx.getUniformLocation(p1, 'uTex'),
                       uSrcSize: ctx.getUniformLocation(p1, 'uSrcSize'),
                       uDstSize: ctx.getUniformLocation(p1, 'uDstSize'),
-                      uDeblock: ctx.getUniformLocation(p1, 'uDeblock'),
-                      uSrcSharpen: ctx.getUniformLocation(p1, 'uSrcSharpen'),
+                      uDenoise: ctx.getUniformLocation(p1, 'uDenoise'),
                       uAntiRing: ctx.getUniformLocation(p1, 'uAntiRing'),
                       uDownscale: ctx.getUniformLocation(p1, 'uDownscale'),
                     };
                     glLoc2 = {
                       uTex: ctx.getUniformLocation(p2, 'uTex'),
+                      uRawTex: ctx.getUniformLocation(p2, 'uRawTex'),
                       uSrcSize: ctx.getUniformLocation(p2, 'uSrcSize'),
                       uDstSize: ctx.getUniformLocation(p2, 'uDstSize'),
-                      uEdgeTighten: ctx.getUniformLocation(p2, 'uEdgeTighten'),
-                      uFineSharp: ctx.getUniformLocation(p2, 'uFineSharp'),
+                      uSharp: ctx.getUniformLocation(p2, 'uSharp'),
                       uMedClarity: ctx.getUniformLocation(p2, 'uMedClarity'),
-                      uPolish: ctx.getUniformLocation(p2, 'uPolish'),
+                      uContrast: ctx.getUniformLocation(p2, 'uContrast'),
+                      uSplitPos: ctx.getUniformLocation(p2, 'uSplitPos'),
                     };
                     if (!contextLostBound) {
                       contextLostBound = true;
@@ -487,89 +437,79 @@ export function buildVideoEnhancementEngineScript(): string {
                 active: false,
                 outW: plan ? plan.outputWidth : 0,
                 outH: plan ? plan.outputHeight : 0,
-                deblock: 0,
-                srcSharpen: 0,
-                edgeTighten: 0,
-                fineSharp: 0,
+                denoise: 0,
+                sharp: 0,
                 medClarity: 0,
-                polish: 0,
-                antiRing: 0.65,
+                contrast: 0,
+                antiRing: 0.45,
                 downscale: 0,
+                splitPos: -1,
               };
             }
 
+            const splitPos = state.compareMode === 'split' ? 0.5 : -1.0;
+
             if (plan.downscale >= 0.5) {
-              const sharpNormDown = state.enhancementEnabled ? Math.max(0, Math.min(1, state.sharpeningLevel / 100)) : 0;
+              const sharpNormDown = state.enhancementEnabled ? Math.max(0, Math.min(1, (Number(state.sharpeningLevel) || 0) / 100)) : 0;
+              const contrastNormDown = state.enhancementEnabled ? Math.max(0, Math.min(1, (Number(state.contrastLevel) || 0) / 100)) : 0;
               return {
                 active: true,
                 outW: plan.outputWidth,
                 outH: plan.outputHeight,
-                deblock: 0,
-                srcSharpen: 0,
-                edgeTighten: 0,
-                fineSharp: sharpNormDown * (plan.outputTierHeight >= 720 ? 0.18 : 0.08),
+                denoise: 0,
+                sharp: sharpNormDown * 0.45,
                 medClarity: 0,
-                polish: 0,
-                antiRing: 0.65,
+                contrast: contrastNormDown * 0.65,
+                antiRing: 0.45,
                 downscale: 1,
+                splitPos,
               };
             }
 
             const enhanceOn = Boolean(state.enhancementEnabled);
             if (!enhanceOn) {
-              // Pure Catmull-Rom upscaling without sharpening/denoise filters
               return {
-                active: plan.isUpscaledOutput,
+                active: plan.isUpscaledOutput || splitPos >= 0,
                 outW: plan.outputWidth,
                 outH: plan.outputHeight,
-                deblock: 0,
-                srcSharpen: 0,
-                edgeTighten: 0,
-                fineSharp: 0,
+                denoise: 0,
+                sharp: 0,
                 medClarity: 0,
-                polish: 0,
-                antiRing: 0.68,
+                contrast: 0,
+                antiRing: 0.48,
                 downscale: 0,
+                splitPos,
               };
             }
 
             const sharpScalar = Math.max(0, Math.min(1, (Number(state.sharpeningLevel) || 0) / 100));
-            const sharpGain = sharpScalar * 1.45; // 68% default ~= 0.99x nominal baseline
-            const perfScale = state.performanceMode === 'balanced' ? 0.78 : 1.0;
+            const contrastScalar = Math.max(0, Math.min(1, (Number(state.contrastLevel) || 0) / 100));
+            const perfMult = state.performanceMode === 'balanced' ? 0.90 : 1.0;
             const srcH = plan.sourceHeight || 720;
 
-            let baseDeblock = state.denoiseEnabled ? (srcH <= 540 ? 0.22 : srcH < 980 ? 0.17 : 0.11) : 0;
-            let baseSrcSharp = (srcH <= 540 ? 1.02 : srcH < 980 ? 0.85 : 0.62) * sharpGain;
-            let baseEdgeTighten = (plan.isUpscaledOutput ? (srcH <= 540 ? 1.28 : 1.08) : 0.65) * sharpGain * perfScale;
-            let baseFineSharp = (srcH <= 540 ? 1.05 : srcH < 980 ? 0.88 : 0.72) * sharpGain;
-            let baseMedClarity = (srcH <= 540 ? 0.78 : srcH < 980 ? 0.62 : 0.44) * sharpGain * perfScale;
-            let basePolish = (srcH <= 540 ? 0.10 : 0.075) * (state.performanceMode === 'balanced' ? 0.7 : 1.0);
-            const antiRing = srcH <= 540 ? 0.56 : srcH < 980 ? 0.62 : 0.70;
+            const baseDenoise = state.denoiseEnabled ? (srcH <= 540 ? 0.65 : srcH < 980 ? 0.48 : 0.34) : 0;
+            let baseSharp = sharpScalar * 1.60 * perfMult;
+            let baseMedClarity = sharpScalar * (srcH <= 540 ? 1.15 : 0.92) * perfMult;
+            const baseContrast = contrastScalar;
+            const antiRing = srcH <= 540 ? 0.42 : 0.48;
 
-            // Dynamic throttle adaptation from VideoPerformanceMonitor
             if (throttleLevel === 1) {
-              baseMedClarity = 0;
-              baseEdgeTighten *= 0.6;
-              basePolish *= 0.5;
+              baseMedClarity *= 0.45;
             } else if (throttleLevel >= 2) {
-              baseEdgeTighten = 0;
               baseMedClarity = 0;
-              basePolish = 0;
-              baseFineSharp *= 0.55;
             }
 
             return {
               active: true,
               outW: plan.outputWidth,
               outH: plan.outputHeight,
-              deblock: baseDeblock,
-              srcSharpen: baseSrcSharp,
-              edgeTighten: baseEdgeTighten,
-              fineSharp: baseFineSharp,
+              denoise: baseDenoise,
+              sharp: baseSharp,
               medClarity: baseMedClarity,
-              polish: basePolish,
+              contrast: baseContrast,
               antiRing,
               downscale: 0,
+              splitPos,
             };
           };
 
@@ -596,20 +536,39 @@ export function buildVideoEnhancementEngineScript(): string {
                 const handled = externalAiHook(videoEl, canvas, plan, u);
                 if (handled) {
                   lastDrawnTime = videoEl.currentTime || 0;
-                  return { ok: true, drawMs: (performance.now ? performance.now() : Date.now()) - t0 };
+                  framesProcessed += 1;
+                  lastDrawMs = (performance.now ? performance.now() : Date.now()) - t0;
+                  lastDrawTimestamp = Date.now();
+                  return { ok: true, drawMs: lastDrawMs };
                 }
               }
 
               if (use2dFallback && ctx2d) {
                 ctx2d.imageSmoothingEnabled = true;
                 ctx2d.imageSmoothingQuality = u.downscale ? 'low' : 'high';
-                const sharpFactor = state.enhancementEnabled && state.sharpeningLevel > 40 ? 1.07 : 1.02;
+                const cBoost = 1 + u.contrast * 0.14 + u.sharp * 0.04;
+                const sBoost = 1 + u.contrast * 0.08;
                 ctx2d.filter = state.enhancementEnabled
-                  ? 'contrast(' + sharpFactor.toFixed(2) + ') saturate(1.04)'
+                  ? 'contrast(' + cBoost.toFixed(2) + ') saturate(' + sBoost.toFixed(2) + ')'
                   : 'none';
                 ctx2d.drawImage(videoEl, 0, 0, outW, outH);
+                if (u.splitPos >= 0) {
+                  const splitPx = Math.round(outW * u.splitPos);
+                  ctx2d.save();
+                  ctx2d.beginPath();
+                  ctx2d.rect(0, 0, splitPx, outH);
+                  ctx2d.clip();
+                  ctx2d.filter = 'none';
+                  ctx2d.drawImage(videoEl, 0, 0, outW, outH);
+                  ctx2d.restore();
+                  ctx2d.fillStyle = '#E50914';
+                  ctx2d.fillRect(splitPx - 1, 0, 3, outH);
+                }
                 lastDrawnTime = videoEl.currentTime || 0;
-                return { ok: true, drawMs: (performance.now ? performance.now() : Date.now()) - t0 };
+                framesProcessed += 1;
+                lastDrawMs = (performance.now ? performance.now() : Date.now()) - t0;
+                lastDrawTimestamp = Date.now();
+                return { ok: true, drawMs: lastDrawMs };
               }
 
               if (!ensureFbo(outW, outH)) {
@@ -618,14 +577,17 @@ export function buildVideoEnhancementEngineScript(): string {
                   ctx2d.imageSmoothingQuality = u.downscale ? 'low' : 'high';
                   ctx2d.drawImage(videoEl, 0, 0, outW, outH);
                   lastDrawnTime = videoEl.currentTime || 0;
-                  return { ok: true, drawMs: (performance.now ? performance.now() : Date.now()) - t0 };
+                  framesProcessed += 1;
+                  lastDrawMs = (performance.now ? performance.now() : Date.now()) - t0;
+                  lastDrawTimestamp = Date.now();
+                  return { ok: true, drawMs: lastDrawMs };
                 }
                 return false;
               }
 
               if (glVao) gl.bindVertexArray(glVao);
 
-              // Pass 1: Bilateral Denoise + Source De-blur + Catmull-Rom Bicubic -> FBO
+              // Pass 1: Catmull-Rom Bicubic Upscale + Spatial Denoise -> FBO
               gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo);
               gl.viewport(0, 0, outW, outH);
               gl.useProgram(glProg1);
@@ -636,30 +598,35 @@ export function buildVideoEnhancementEngineScript(): string {
               gl.uniform1i(glLoc1.uTex, 0);
               gl.uniform2f(glLoc1.uSrcSize, natW, natH);
               gl.uniform2f(glLoc1.uDstSize, outW, outH);
-              gl.uniform1f(glLoc1.uDeblock, u.deblock);
-              gl.uniform1f(glLoc1.uSrcSharpen, u.srcSharpen);
+              gl.uniform1f(glLoc1.uDenoise, u.denoise);
               gl.uniform1f(glLoc1.uAntiRing, u.antiRing);
               gl.uniform1f(glLoc1.uDownscale, u.downscale);
               gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-              // Pass 2: Edge Tightening + Adaptive Sharpening + Tone Balance -> Canvas
+              // Pass 2: Unsharp Mask Convolution + Contrast/Definition + Live Split Divider -> Canvas
               gl.bindFramebuffer(gl.FRAMEBUFFER, null);
               gl.viewport(0, 0, outW, outH);
               gl.useProgram(glProg2);
               gl.activeTexture(gl.TEXTURE0);
               gl.bindTexture(gl.TEXTURE_2D, glFboTex);
               gl.uniform1i(glLoc2.uTex, 0);
+              gl.activeTexture(gl.TEXTURE1);
+              gl.bindTexture(gl.TEXTURE_2D, glTex);
+              gl.uniform1i(glLoc2.uRawTex, 1);
               gl.uniform2f(glLoc2.uSrcSize, natW, natH);
               gl.uniform2f(glLoc2.uDstSize, outW, outH);
-              gl.uniform1f(glLoc2.uEdgeTighten, u.edgeTighten);
-              gl.uniform1f(glLoc2.uFineSharp, u.fineSharp);
+              gl.uniform1f(glLoc2.uSharp, u.sharp);
               gl.uniform1f(glLoc2.uMedClarity, u.medClarity);
-              gl.uniform1f(glLoc2.uPolish, u.polish);
+              gl.uniform1f(glLoc2.uContrast, u.contrast);
+              gl.uniform1f(glLoc2.uSplitPos, u.splitPos);
               gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
               if (glVao) gl.bindVertexArray(null);
               lastDrawnTime = videoEl.currentTime || 0;
-              return { ok: true, drawMs: (performance.now ? performance.now() : Date.now()) - t0 };
+              framesProcessed += 1;
+              lastDrawMs = (performance.now ? performance.now() : Date.now()) - t0;
+              lastDrawTimestamp = Date.now();
+              return { ok: true, drawMs: lastDrawMs };
             } catch (err) {
               if (err && (err.name === 'SecurityError' || String(err).includes('tainted'))) {
                 corsBlocked = true;
@@ -735,7 +702,7 @@ export function buildVideoEnhancementEngineScript(): string {
 
           const evaluateExternalAiCapability = () => ({
             supported: false,
-            reason: 'Super-resolução neural (ESRGAN/ONNX) não executada em tempo real por limite de largura de banda e GPU do dispositivo; ativo upscaling WebGL2 Catmull-Rom + nitidez adaptativa.',
+            reason: 'Processamento em tempo real executado via WebGL2 (Catmull-Rom bicúbico + Unsharp Mask + redução de ruído espacial + contraste adaptativo).',
           });
 
           const registerExternalFrameProcessor = (fn) => {
@@ -746,6 +713,9 @@ export function buildVideoEnhancementEngineScript(): string {
             backend: backendName,
             webGpuAvailable: webGpuSupported,
             corsBlocked,
+            framesProcessed,
+            lastDrawMs: Number(lastDrawMs.toFixed(2)),
+            lastDrawTimestamp,
             aiSuperRes: evaluateExternalAiCapability(),
           });
 
