@@ -720,22 +720,49 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     });
 
-    void supabase.auth
-      .getSession()
-      .then(({ data, error }) => {
+    const isRetryableNetworkAuthError = (err: unknown): boolean => {
+      if (!err || typeof err !== 'object') return false;
+      const name = String((err as { name?: unknown }).name || '');
+      const msg = String((err as { message?: unknown }).message || '');
+      return (
+        name === 'AuthRetryableFetchError' ||
+        /failed to fetch|networkerror|load failed|fetch/i.test(msg)
+      );
+    };
+
+    const restoreSessionWithRetry = async () => {
+      const client = supabase;
+      if (!client) return { session: null, error: null as unknown };
+      const first = await client.auth.getSession();
+      if (!first.error || !isRetryableNetworkAuthError(first.error)) {
+        return { session: first.data.session, error: first.error };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      if (!active) return { session: null, error: null as unknown };
+      const second = await client.auth.getSession();
+      return { session: second.data.session, error: second.error };
+    };
+
+    void restoreSessionWithRetry()
+      .then(({ session, error }) => {
         if (!active) return;
         if (error) {
-          console.error('Unable to restore the Supabase session.', error);
-          pushToast('Não foi possível restaurar sua sessão. Entre novamente.');
+          if (isRetryableNetworkAuthError(error)) {
+            console.warn('Supabase session check deferred due to network reachability.', error);
+            pushToast('Sem conexão no momento para validar sua sessão.');
+          } else {
+            console.error('Unable to restore the Supabase session.', error);
+            pushToast('Não foi possível restaurar sua sessão. Entre novamente.');
+          }
         }
-        acceptSession(data.session?.user || null);
-        if (data.session?.user) {
+        acceptSession(session?.user || null);
+        if (session?.user) {
           maybeActivateDnsWelcomeForUser(
-            data.session.user,
+            session.user,
             Boolean(lfConfirmToken || callbackType === 'signup' || hasPkceCode)
           );
         }
-        if (lfConfirmToken && !redirectError && !handoffSent && (data.session || hasPkceCode)) {
+        if (lfConfirmToken && !redirectError && !handoffSent && (session || hasPkceCode)) {
           handoffSent = true;
           notifyHandoffConfirmed(lfConfirmToken);
           setIsConfirmedRedirectTab(true);
@@ -754,8 +781,13 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       })
       .catch((error: unknown) => {
         if (!active) return;
-        console.error('Unable to restore the Supabase session.', error);
-        pushToast('Não foi possível restaurar sua sessão. Entre novamente.');
+        if (isRetryableNetworkAuthError(error)) {
+          console.warn('Supabase session check deferred due to network reachability.', error);
+          pushToast('Sem conexão no momento para validar sua sessão.');
+        } else {
+          console.error('Unable to restore the Supabase session.', error);
+          pushToast('Não foi possível restaurar sua sessão. Entre novamente.');
+        }
         acceptSession(null);
       })
       .finally(() => {

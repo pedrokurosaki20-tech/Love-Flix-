@@ -117,6 +117,7 @@ export function registerApiRoutes(app: Express): void {
       req.url.startsWith('/bridge/') ||
       req.url.startsWith('/account/contact-verification/') ||
       req.url.startsWith('/auth/confirm-handoff/') ||
+      req.url.startsWith('/supabase-proxy/') ||
       req.url === '/health' ||
       req.url.startsWith('/health?')
     ) {
@@ -132,6 +133,110 @@ export function registerApiRoutes(app: Express): void {
   app.get('/api/health', (_req: Request, res: Response) => {
     const apiKey = process.env.TMDB_API_KEY || FALLBACK_SERVER_KEY;
     res.json({ ok: true, tmdbConfigured: Boolean(apiKey) });
+  });
+
+  app.options('/api/supabase-proxy/*', (_req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader(
+      'Access-Control-Allow-Methods',
+      'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+    );
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'authorization, x-client-info, apikey, content-type, x-supabase-api-version, prefer, range, x-upsert'
+    );
+    res.status(204).end();
+  });
+
+  app.all('/api/supabase-proxy/*', async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    try {
+      const rawBaseUrl = (
+        process.env.SUPABASE_URL ||
+        process.env.VITE_SUPABASE_URL ||
+        'https://umginlxnunahennujkan.supabase.co'
+      )
+        .trim()
+        .replace(/\/rest\/v1\/?$/i, '')
+        .replace(/\/auth\/v1\/?$/i, '')
+        .replace(/\/+$/, '');
+
+      const rawSubpath = ((req.params as Record<string, string>)[0] || '')
+        .replace(/^\/+/, '')
+        .replace(/\.\./g, '');
+
+      const allowedPrefixes = ['auth/v1/', 'rest/v1/', 'storage/v1/', 'functions/v1/'];
+      if (!allowedPrefixes.some((p) => rawSubpath.startsWith(p))) {
+        res.status(400).json({ error: 'Endpoint Supabase não permitido.' });
+        return;
+      }
+
+      const qIdx = req.originalUrl.indexOf('?');
+      const queryPart = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
+      const upstreamUrl = `${rawBaseUrl}/${rawSubpath}${queryPart}`;
+
+      const forwardHeaders: Record<string, string> = {};
+      const allowedHeaderNames = [
+        'apikey',
+        'authorization',
+        'content-type',
+        'accept',
+        'prefer',
+        'range',
+        'x-client-info',
+        'x-supabase-api-version',
+        'x-upsert',
+      ];
+      for (const name of allowedHeaderNames) {
+        const val = req.headers[name];
+        if (typeof val === 'string' && val) {
+          forwardHeaders[name] = val;
+        }
+      }
+
+      let bodyPayload: string | Uint8Array | undefined;
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        if (Buffer.isBuffer(req.body)) {
+          bodyPayload = new Uint8Array(req.body);
+        } else if (typeof req.body === 'string') {
+          bodyPayload = req.body;
+        } else if (req.body && typeof req.body === 'object') {
+          const hasKeys = Array.isArray(req.body) || Object.keys(req.body).length > 0;
+          const isJsonHeader = (forwardHeaders['content-type'] || '')
+            .toLowerCase()
+            .includes('application/json');
+          if (hasKeys || isJsonHeader) {
+            bodyPayload = JSON.stringify(req.body);
+          }
+        }
+      }
+
+      const upstream = await fetch(upstreamUrl, {
+        method: req.method,
+        headers: forwardHeaders,
+        body: bodyPayload as BodyInit | undefined,
+        signal: AbortSignal.timeout(12000),
+      });
+
+      res.status(upstream.status);
+      const passRespHeaders = [
+        'content-type',
+        'content-range',
+        'x-total-count',
+        'cache-control',
+      ];
+      for (const hName of passRespHeaders) {
+        const hVal = upstream.headers.get(hName);
+        if (hVal) res.setHeader(hName, hVal);
+      }
+
+      const rawBuf = Buffer.from(await upstream.arrayBuffer());
+      res.end(rawBuf);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Falha ao conectar ao serviço de autenticação.' });
+      }
+    }
   });
 
   app.get('/api/tmdb/*', async (req: Request, res: Response) => {
