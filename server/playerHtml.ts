@@ -3397,6 +3397,10 @@ ${qualityEcosystemEnabled ? `
         enforceTrimFloor();
         configureQualityEngine();
       });
+      video.addEventListener('resize', () => {
+        applySmartVideoScale();
+        configureQualityEngine();
+      });
       video.addEventListener('seeking', enforceTrimFloor);
       video.addEventListener('enterpictureinpicture', () => {
         updateControlIcons();

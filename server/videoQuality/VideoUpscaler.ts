@@ -151,7 +151,6 @@ export function buildVideoUpscalerScript(): string {
             }
             let autoCapH = 1080;
             if (env.isSlowNet) autoCapH = 480;
-            else if (env.isMediumNet || (state && state.performanceMode === 'balanced' && env.isWeakDevice)) autoCapH = 720;
 
             const eligible = entries.filter((e) => e.h > 0 && e.h <= autoCapH).sort((a, b) => b.h - a.h || b.bw - a.bw);
             if (eligible.length > 0) {

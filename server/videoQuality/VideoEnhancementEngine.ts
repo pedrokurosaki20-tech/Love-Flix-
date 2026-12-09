@@ -21,7 +21,7 @@ export function buildVideoEnhancementEngineScript(): string {
           '}',
         ].join('\\n');
 
-        // Pass 1: Catmull-Rom Bicubic Upscaling (or clean downscale) + Edge-Preserving Spatial Denoise
+        // Pass 1: Catmull-Rom Bicubic Upscaling (or clean 9-tap downscale) + Edge-Preserving Bilateral Deblock & Denoise
         const FS_PASS1_SRC = [
           '#version 300 es',
           'precision highp float;',
@@ -93,23 +93,29 @@ export function buildVideoEnhancementEngineScript(): string {
           '    vec3 sS = texture(uTex, vUv + vec2(0.0, invSrc.y)).rgb;',
           '    vec3 sW = texture(uTex, vUv + vec2(-invSrc.x, 0.0)).rgb;',
           '    vec3 sE = texture(uTex, vUv + vec2(invSrc.x, 0.0)).rgb;',
-          '    float lN = getLuma(sN);',
-          '    float lS = getLuma(sS);',
-          '    float lW = getLuma(sW);',
-          '    float lE = getLuma(sE);',
+          '    vec3 sNW = texture(uTex, vUv + vec2(-invSrc.x, -invSrc.y)).rgb;',
+          '    vec3 sNE = texture(uTex, vUv + vec2(invSrc.x, -invSrc.y)).rgb;',
+          '    vec3 sSW = texture(uTex, vUv + vec2(-invSrc.x, invSrc.y)).rgb;',
+          '    vec3 sSE = texture(uTex, vUv + vec2(invSrc.x, invSrc.y)).rgb;',
+          '    float lN = getLuma(sN); float lS = getLuma(sS);',
+          '    float lW = getLuma(sW); float lE = getLuma(sE);',
           '    float grad = length(vec2(lE - lW, lS - lN));',
-          '    float flatMask = 1.0 - smoothstep(0.018, 0.075, grad);',
+          '    float flatMask = 1.0 - smoothstep(0.025, 0.11, grad);',
           '    if (flatMask > 0.01) {',
-          '      vec3 dN = sN - color;',
-          '      vec3 dS = sS - color;',
-          '      vec3 dW = sW - color;',
-          '      vec3 dE = sE - color;',
-          '      float wN = exp(-dot(dN, dN) * 280.0);',
-          '      float wS = exp(-dot(dS, dS) * 280.0);',
-          '      float wW = exp(-dot(dW, dW) * 280.0);',
-          '      float wE = exp(-dot(dE, dE) * 280.0);',
-          '      float wSum = 1.0 + wN + wS + wW + wE;',
-          '      vec3 bilat = (color + sN * wN + sS * wS + sW * wW + sE * wE) / wSum;',
+          '      vec3 dN = sN - color; vec3 dS = sS - color;',
+          '      vec3 dW = sW - color; vec3 dE = sE - color;',
+          '      vec3 dNW = sNW - color; vec3 dNE = sNE - color;',
+          '      vec3 dSW = sSW - color; vec3 dSE = sSE - color;',
+          '      float wN = exp(-dot(dN, dN) * 180.0);',
+          '      float wS = exp(-dot(dS, dS) * 180.0);',
+          '      float wW = exp(-dot(dW, dW) * 180.0);',
+          '      float wE = exp(-dot(dE, dE) * 180.0);',
+          '      float wNW = exp(-dot(dNW, dNW) * 210.0) * 0.70;',
+          '      float wNE = exp(-dot(dNE, dNE) * 210.0) * 0.70;',
+          '      float wSW = exp(-dot(dSW, dSW) * 210.0) * 0.70;',
+          '      float wSE = exp(-dot(dSE, dSE) * 210.0) * 0.70;',
+          '      float wSum = 1.0 + wN + wS + wW + wE + wNW + wNE + wSW + wSE;',
+          '      vec3 bilat = (color + sN * wN + sS * wS + sW * wW + sE * wE + sNW * wNW + sNE * wNE + sSW * wSW + sSE * wSE) / wSum;',
           '      color = mix(color, bilat, clamp(uDenoise, 0.0, 1.0) * flatMask);',
           '    }',
           '  }',
@@ -117,16 +123,93 @@ export function buildVideoEnhancementEngineScript(): string {
           '}',
         ].join('\\n');
 
-        // Pass 2: Multi-Scale Unsharp Mask Convolution + Moderate Contrast/Definition + Honest Live Split Divider
+        // Pass 2: Directional Edge Reconstruction (Gradient Shock-Warp) + Multi-Scale Local Clarity Restoration
         const FS_PASS2_SRC = [
           '#version 300 es',
           'precision highp float;',
           'uniform sampler2D uTex;',
-          'uniform sampler2D uRawTex;',
           'uniform vec2 uSrcSize;',
           'uniform vec2 uDstSize;',
-          'uniform float uSharp;',
-          'uniform float uMedClarity;',
+          'uniform float uWarp;',
+          'uniform float uClarity;',
+          'in vec2 vUv;',
+          'out vec4 fragColor;',
+          'float getLuma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }',
+          'void main() {',
+          '  vec2 px = 1.0 / max(uDstSize, vec2(1.0));',
+          '  vec3 mc = texture(uTex, vUv).rgb;',
+          '  if (uWarp <= 0.005 && uClarity <= 0.005) {',
+          '    fragColor = vec4(clamp(mc, 0.0, 1.0), 1.0);',
+          '    return;',
+          '  }',
+          '  float scaleFactor = clamp(uDstSize.y / max(uSrcSize.y, 1.0), 1.0, 2.6);',
+          '  vec3 workColor = mc;',
+          '  if (uWarp > 0.005) {',
+          '    vec2 d = px * clamp(scaleFactor * 0.95, 1.0, 2.2);',
+          '    vec3 tl = texture(uTex, vUv + vec2(-d.x, -d.y)).rgb;',
+          '    vec3 tc = texture(uTex, vUv + vec2(0.0, -d.y)).rgb;',
+          '    vec3 tr = texture(uTex, vUv + vec2(d.x, -d.y)).rgb;',
+          '    vec3 ml = texture(uTex, vUv + vec2(-d.x, 0.0)).rgb;',
+          '    vec3 mr = texture(uTex, vUv + vec2(d.x, 0.0)).rgb;',
+          '    vec3 bl = texture(uTex, vUv + vec2(-d.x, d.y)).rgb;',
+          '    vec3 bc = texture(uTex, vUv + vec2(0.0, d.y)).rgb;',
+          '    vec3 br = texture(uTex, vUv + vec2(d.x, d.y)).rgb;',
+          '    float lTL = getLuma(tl); float lTC = getLuma(tc); float lTR = getLuma(tr);',
+          '    float lML = getLuma(ml); float lMC = getLuma(mc); float lMR = getLuma(mr);',
+          '    float lBL = getLuma(bl); float lBC = getLuma(bc); float lBR = getLuma(br);',
+          '    float gx = (lTR + 2.0 * lMR + lBR) - (lTL + 2.0 * lML + lBL);',
+          '    float gy = (lBL + 2.0 * lBC + lBR) - (lTL + 2.0 * lTC + lTR);',
+          '    float gMag = length(vec2(gx, gy));',
+          '    float edgeConf = smoothstep(0.025, 0.22, gMag);',
+          '    if (edgeConf > 0.01) {',
+          '      vec2 n = vec2(gx, gy) / max(gMag, 1e-4);',
+          '      float lPlus = getLuma(texture(uTex, vUv + n * d).rgb);',
+          '      float lMinus = getLuma(texture(uTex, vUv - n * d).rgb);',
+          '      float d2 = lPlus + lMinus - 2.0 * lMC;',
+          '      float dirSign = clamp(-d2 * 14.0, -1.0, 1.0);',
+          '      vec2 warpDist = px * clamp(scaleFactor * 1.15, 0.9, 2.6) * clamp(uWarp, 0.0, 1.25);',
+          '      vec2 warpUv = clamp(vUv + n * (dirSign * edgeConf) * warpDist, px * 0.5, 1.0 - px * 0.5);',
+          '      vec3 warped = texture(uTex, warpUv).rgb;',
+          '      vec3 mnN = min(min(min(tl, tc), min(tr, ml)), min(min(mc, mr), min(min(bl, bc), br)));',
+          '      vec3 mxN = max(max(max(tl, tc), max(tr, ml)), max(max(mc, mr), max(max(bl, bc), br)));',
+          '      warped = clamp(warped, mnN, mxN);',
+          '      workColor = mix(mc, warped, edgeConf * clamp(uWarp * 0.85, 0.0, 0.92));',
+          '    }',
+          '  }',
+          '  if (uClarity > 0.005) {',
+          '    vec2 rW = px * clamp(scaleFactor * 3.0, 3.0, 6.5);',
+          '    float lC = getLuma(workColor);',
+          '    float lW1 = getLuma(texture(uTex, vUv + vec2(0.0, -rW.y)).rgb);',
+          '    float lW2 = getLuma(texture(uTex, vUv + vec2(0.0, rW.y)).rgb);',
+          '    float lW3 = getLuma(texture(uTex, vUv + vec2(-rW.x, 0.0)).rgb);',
+          '    float lW4 = getLuma(texture(uTex, vUv + vec2(rW.x, 0.0)).rgb);',
+          '    float lW5 = getLuma(texture(uTex, vUv + vec2(-rW.x, -rW.y)).rgb);',
+          '    float lW6 = getLuma(texture(uTex, vUv + vec2(rW.x, -rW.y)).rgb);',
+          '    float lW7 = getLuma(texture(uTex, vUv + vec2(-rW.x, rW.y)).rgb);',
+          '    float lW8 = getLuma(texture(uTex, vUv + vec2(rW.x, rW.y)).rgb);',
+          '    float blurWide = (lC * 2.0 + lW1 + lW2 + lW3 + lW4 + (lW5 + lW6 + lW7 + lW8) * 0.75) / 9.0;',
+          '    float highWide = lC - blurWide;',
+          '    float noiseGate = smoothstep(0.004, 0.014, abs(highWide));',
+          '    float rawDelta = highWide * (1.85 * uClarity * noiseGate);',
+          '    float delta = (rawDelta * 0.42) / (0.42 + abs(rawDelta));',
+          '    float targetL = clamp(lC + delta, 0.0, 1.0);',
+          '    vec3 addCol = clamp(workColor + vec3(targetL - lC), 0.0, 1.0);',
+          '    float ratio = clamp(targetL / max(lC, 0.025), 0.45, 1.85);',
+          '    vec3 mulCol = clamp(workColor * ratio, 0.0, 1.0);',
+          '    workColor = mix(addCol, mulCol, smoothstep(0.02, 0.10, lC));',
+          '  }',
+          '  fragColor = vec4(clamp(workColor, 0.0, 1.0), 1.0);',
+          '}',
+        ].join('\\n');
+
+        // Pass 3: FidelityFX CAS (Contrast Adaptive Sharpening) + Filmic Black-Floor & Selective Vibrance + A/B Split Divider
+        const FS_PASS3_SRC = [
+          '#version 300 es',
+          'precision highp float;',
+          'uniform sampler2D uTex;',
+          'uniform sampler2D uRawTex;',
+          'uniform vec2 uDstSize;',
+          'uniform float uCasSharp;',
           'uniform float uContrast;',
           'uniform float uSplitPos;',
           'in vec2 vUv;',
@@ -147,46 +230,34 @@ export function buildVideoEnhancementEngineScript(): string {
           '    fragColor = vec4(0.95, 0.15, 0.22, 1.0);',
           '    return;',
           '  }',
-          '  vec3 color = texture(uTex, vUv).rgb;',
-          '  float scaleFactor = clamp(uDstSize.y / max(uSrcSize.y, 1.0), 1.0, 2.6);',
-          '  if (uSharp > 0.005 || uMedClarity > 0.005) {',
-          '    float lC = getLuma(color);',
-          '    vec2 r1 = px * clamp(scaleFactor * 0.85, 1.0, 2.1);',
-          '    float lN = getLuma(texture(uTex, vUv + vec2(0.0, -r1.y)).rgb);',
-          '    float lS = getLuma(texture(uTex, vUv + vec2(0.0, r1.y)).rgb);',
-          '    float lW = getLuma(texture(uTex, vUv + vec2(-r1.x, 0.0)).rgb);',
-          '    float lE = getLuma(texture(uTex, vUv + vec2(r1.x, 0.0)).rgb);',
-          '    float lNW = getLuma(texture(uTex, vUv + vec2(-r1.x, -r1.y)).rgb);',
-          '    float lNE = getLuma(texture(uTex, vUv + vec2(r1.x, -r1.y)).rgb);',
-          '    float lSW = getLuma(texture(uTex, vUv + vec2(-r1.x, r1.y)).rgb);',
-          '    float lSE = getLuma(texture(uTex, vUv + vec2(r1.x, r1.y)).rgb);',
-          '    float blurFine = (lC * 4.0 + (lN + lS + lW + lE) * 2.0 + (lNW + lNE + lSW + lSE)) / 16.0;',
-          '    float highFine = lC - blurFine;',
-          '    float fineGate = smoothstep(0.003, 0.020, abs(highFine));',
-          '    float highMed = 0.0;',
-          '    if (uMedClarity > 0.005) {',
-          '      vec2 r2 = px * clamp(scaleFactor * 2.25, 2.2, 4.4);',
-          '      float lM1 = getLuma(texture(uTex, vUv + vec2(-r2.x, -r2.y)).rgb);',
-          '      float lM2 = getLuma(texture(uTex, vUv + vec2(r2.x, -r2.y)).rgb);',
-          '      float lM3 = getLuma(texture(uTex, vUv + vec2(-r2.x, r2.y)).rgb);',
-          '      float lM4 = getLuma(texture(uTex, vUv + vec2(r2.x, r2.y)).rgb);',
-          '      float blurMed = (lC + lM1 + lM2 + lM3 + lM4) * 0.2;',
-          '      highMed = (lC - blurMed) * smoothstep(0.004, 0.025, abs(lC - blurMed));',
-          '    }',
-          '    float rawDelta = highFine * (3.15 * uSharp * fineGate) + highMed * (1.10 * uMedClarity);',
-          '    float delta = (rawDelta * 0.36) / (0.36 + abs(rawDelta));',
-          '    float targetL = clamp(lC + delta, 0.0, 1.0);',
-          '    vec3 addCol = clamp(color + vec3(targetL - lC), 0.0, 1.0);',
-          '    float ratio = clamp(targetL / max(lC, 0.025), 0.35, 2.10);',
-          '    vec3 mulCol = clamp(color * ratio, 0.0, 1.0);',
-          '    color = mix(addCol, mulCol, smoothstep(0.02, 0.11, lC));',
+          '  vec3 e = texture(uTex, vUv).rgb;',
+          '  vec3 color = e;',
+          '  if (uCasSharp > 0.005) {',
+          '    vec3 b = texture(uTex, vUv + vec2(0.0, -px.y)).rgb;',
+          '    vec3 h = texture(uTex, vUv + vec2(0.0, px.y)).rgb;',
+          '    vec3 d = texture(uTex, vUv + vec2(-px.x, 0.0)).rgb;',
+          '    vec3 f = texture(uTex, vUv + vec2(px.x, 0.0)).rgb;',
+          '    vec3 mnRGB = min(min(min(d, e), min(f, b)), h);',
+          '    vec3 mxRGB = max(max(max(d, e), max(f, b)), h);',
+          '    vec3 ampRGB = clamp(min(mnRGB, 1.0 - mxRGB) / max(mxRGB, vec3(1e-4)), 0.0, 1.0);',
+          '    ampRGB = sqrt(ampRGB);',
+          '    float peak = -1.0 / mix(16.0, 5.0, clamp(uCasSharp, 0.0, 1.0));',
+          '    vec3 wRGB = ampRGB * peak;',
+          '    vec3 rcpWeight = 1.0 / max(1.0 + 4.0 * wRGB, vec3(0.08));',
+          '    color = clamp((b * wRGB + d * wRGB + f * wRGB + h * wRGB + e) * rcpWeight, 0.0, 1.0);',
           '  }',
           '  if (uContrast > 0.005) {',
           '    vec3 sCurve = color * color * (3.0 - 2.0 * color);',
-          '    color = mix(color, sCurve, uContrast * 0.42);',
+          '    color = mix(color, sCurve, uContrast * 0.48);',
+          '    float lumToe = getLuma(color);',
+          '    float toeMask = 1.0 - smoothstep(0.02, 0.22, lumToe);',
+          '    color = max(color - vec3(0.022 * uContrast * toeMask), vec3(0.0));',
+          '    float maxC = max(color.r, max(color.g, color.b));',
+          '    float minC = min(color.r, min(color.g, color.b));',
+          '    float sat = maxC - minC;',
           '    float finalL = getLuma(color);',
-          '    float satBoost = 1.0 + (uContrast * 0.20) * (1.0 - abs(finalL * 2.0 - 1.0));',
-          '    color = clamp(vec3(finalL) + (color - vec3(finalL)) * satBoost, 0.0, 1.0);',
+          '    float vibrance = 1.0 + uContrast * 0.34 * (1.0 - sat) * (1.0 - abs(finalL * 2.0 - 1.0) * 0.5);',
+          '    color = clamp(vec3(finalL) + (color - vec3(finalL)) * vibrance, 0.0, 1.0);',
           '  }',
           '  fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);',
           '}',
@@ -198,13 +269,17 @@ export function buildVideoEnhancementEngineScript(): string {
           let glBuf = null;
           let glProg1 = null;
           let glProg2 = null;
+          let glProg3 = null;
           let glTex = null;
-          let glFbo = null;
-          let glFboTex = null;
+          let glFbo1 = null;
+          let glFbo1Tex = null;
+          let glFbo2 = null;
+          let glFbo2Tex = null;
           let glFboW = 0;
           let glFboH = 0;
           let glLoc1 = null;
           let glLoc2 = null;
+          let glLoc3 = null;
           let glInitTried = false;
           let corsBlocked = false;
           let use2dFallback = false;
@@ -273,14 +348,27 @@ export function buildVideoEnhancementEngineScript(): string {
             return prog;
           };
 
+          const createLinearTexture = (ctx) => {
+            const t = ctx.createTexture();
+            ctx.bindTexture(ctx.TEXTURE_2D, t);
+            ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE);
+            ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE);
+            ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.LINEAR);
+            ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.LINEAR);
+            return t;
+          };
+
           const releaseGlObjects = () => {
             if (!gl) return;
             try {
-              if (glFboTex) gl.deleteTexture(glFboTex);
+              if (glFbo2Tex) gl.deleteTexture(glFbo2Tex);
+              if (glFbo1Tex) gl.deleteTexture(glFbo1Tex);
               if (glTex) gl.deleteTexture(glTex);
-              if (glFbo) gl.deleteFramebuffer(glFbo);
-              if (glProg1) gl.deleteProgram(glProg1);
+              if (glFbo2) gl.deleteFramebuffer(glFbo2);
+              if (glFbo1) gl.deleteFramebuffer(glFbo1);
+              if (glProg3) gl.deleteProgram(glProg3);
               if (glProg2) gl.deleteProgram(glProg2);
+              if (glProg1) gl.deleteProgram(glProg1);
               if (glBuf) gl.deleteBuffer(glBuf);
               if (glVao && typeof gl.deleteVertexArray === 'function') gl.deleteVertexArray(glVao);
             } catch {}
@@ -289,26 +377,36 @@ export function buildVideoEnhancementEngineScript(): string {
             glBuf = null;
             glProg1 = null;
             glProg2 = null;
+            glProg3 = null;
             glTex = null;
-            glFbo = null;
-            glFboTex = null;
+            glFbo1 = null;
+            glFbo1Tex = null;
+            glFbo2 = null;
+            glFbo2Tex = null;
             glFboW = 0;
             glFboH = 0;
             glLoc1 = null;
             glLoc2 = null;
+            glLoc3 = null;
           };
 
-          const ensureFbo = (w, h) => {
-            if (!gl || !glFbo || !glFboTex) return false;
+          const ensureFbos = (w, h) => {
+            if (!gl || !glFbo1 || !glFbo1Tex || !glFbo2 || !glFbo2Tex) return false;
             if (glFboW === w && glFboH === h) return true;
             glFboW = w;
             glFboH = h;
-            gl.bindTexture(gl.TEXTURE_2D, glFboTex);
+            gl.bindTexture(gl.TEXTURE_2D, glFbo1Tex);
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo);
-            const fboOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo1);
+            const fbo1Ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+
+            gl.bindTexture(gl.TEXTURE_2D, glFbo2Tex);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo2);
+            const fbo2Ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            if (!fboOk) {
+            if (!fbo1Ok || !fbo2Ok) {
               releaseGlObjects();
               try {
                 ctx2d = canvas.getContext('2d', { alpha: false });
@@ -324,7 +422,7 @@ export function buildVideoEnhancementEngineScript(): string {
 
           const ensurePipeline = () => {
             if (corsBlocked || !canvas) return false;
-            if (gl && glProg1 && glProg2 && glTex && glFbo) return true;
+            if (gl && glProg1 && glProg2 && glProg3 && glTex && glFbo1 && glFbo2) return true;
             if (glInitTried && !gl && !use2dFallback) return false;
             probeWebGpuSupport();
             if (!glInitTried) {
@@ -341,7 +439,8 @@ export function buildVideoEnhancementEngineScript(): string {
                 if (ctx) {
                   const p1 = buildProgram(ctx, VS_FLIP_SRC, FS_PASS1_SRC);
                   const p2 = buildProgram(ctx, VS_PASS_SRC, FS_PASS2_SRC);
-                  if (p1 && p2) {
+                  const p3 = buildProgram(ctx, VS_PASS_SRC, FS_PASS3_SRC);
+                  if (p1 && p2 && p3) {
                     const vao = typeof ctx.createVertexArray === 'function' ? ctx.createVertexArray() : null;
                     if (vao) ctx.bindVertexArray(vao);
                     const buf = ctx.createBuffer();
@@ -355,23 +454,17 @@ export function buildVideoEnhancementEngineScript(): string {
                     ctx.vertexAttribPointer(0, 2, ctx.FLOAT, false, 0, 0);
                     if (vao) ctx.bindVertexArray(null);
 
-                    const tex = ctx.createTexture();
-                    ctx.bindTexture(ctx.TEXTURE_2D, tex);
-                    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE);
-                    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE);
-                    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.LINEAR);
-                    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.LINEAR);
+                    const tex = createLinearTexture(ctx);
+                    const fbo1Tex = createLinearTexture(ctx);
+                    const fbo1 = ctx.createFramebuffer();
+                    ctx.bindFramebuffer(ctx.FRAMEBUFFER, fbo1);
+                    ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, fbo1Tex, 0);
 
-                    const fboTex = ctx.createTexture();
-                    ctx.bindTexture(ctx.TEXTURE_2D, fboTex);
-                    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE);
-                    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE);
-                    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.LINEAR);
-                    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.LINEAR);
+                    const fbo2Tex = createLinearTexture(ctx);
+                    const fbo2 = ctx.createFramebuffer();
+                    ctx.bindFramebuffer(ctx.FRAMEBUFFER, fbo2);
+                    ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, fbo2Tex, 0);
 
-                    const fbo = ctx.createFramebuffer();
-                    ctx.bindFramebuffer(ctx.FRAMEBUFFER, fbo);
-                    ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, fboTex, 0);
                     ctx.bindFramebuffer(ctx.FRAMEBUFFER, null);
 
                     gl = ctx;
@@ -379,9 +472,12 @@ export function buildVideoEnhancementEngineScript(): string {
                     glBuf = buf;
                     glProg1 = p1;
                     glProg2 = p2;
+                    glProg3 = p3;
                     glTex = tex;
-                    glFbo = fbo;
-                    glFboTex = fboTex;
+                    glFbo1 = fbo1;
+                    glFbo1Tex = fbo1Tex;
+                    glFbo2 = fbo2;
+                    glFbo2Tex = fbo2Tex;
                     glFboW = 0;
                     glFboH = 0;
                     backendName = 'webgl2';
@@ -395,13 +491,18 @@ export function buildVideoEnhancementEngineScript(): string {
                     };
                     glLoc2 = {
                       uTex: ctx.getUniformLocation(p2, 'uTex'),
-                      uRawTex: ctx.getUniformLocation(p2, 'uRawTex'),
                       uSrcSize: ctx.getUniformLocation(p2, 'uSrcSize'),
                       uDstSize: ctx.getUniformLocation(p2, 'uDstSize'),
-                      uSharp: ctx.getUniformLocation(p2, 'uSharp'),
-                      uMedClarity: ctx.getUniformLocation(p2, 'uMedClarity'),
-                      uContrast: ctx.getUniformLocation(p2, 'uContrast'),
-                      uSplitPos: ctx.getUniformLocation(p2, 'uSplitPos'),
+                      uWarp: ctx.getUniformLocation(p2, 'uWarp'),
+                      uClarity: ctx.getUniformLocation(p2, 'uClarity'),
+                    };
+                    glLoc3 = {
+                      uTex: ctx.getUniformLocation(p3, 'uTex'),
+                      uRawTex: ctx.getUniformLocation(p3, 'uRawTex'),
+                      uDstSize: ctx.getUniformLocation(p3, 'uDstSize'),
+                      uCasSharp: ctx.getUniformLocation(p3, 'uCasSharp'),
+                      uContrast: ctx.getUniformLocation(p3, 'uContrast'),
+                      uSplitPos: ctx.getUniformLocation(p3, 'uSplitPos'),
                     };
                     if (!contextLostBound) {
                       contextLostBound = true;
@@ -414,6 +515,9 @@ export function buildVideoEnhancementEngineScript(): string {
                     }
                     return true;
                   }
+                  if (p1) ctx.deleteProgram(p1);
+                  if (p2) ctx.deleteProgram(p2);
+                  if (p3) ctx.deleteProgram(p3);
                 }
               } catch {
                 releaseGlObjects();
@@ -438,8 +542,9 @@ export function buildVideoEnhancementEngineScript(): string {
                 outW: plan ? plan.outputWidth : 0,
                 outH: plan ? plan.outputHeight : 0,
                 denoise: 0,
-                sharp: 0,
-                medClarity: 0,
+                warp: 0,
+                clarity: 0,
+                casSharp: 0,
                 contrast: 0,
                 antiRing: 0.45,
                 downscale: 0,
@@ -457,8 +562,9 @@ export function buildVideoEnhancementEngineScript(): string {
                 outW: plan.outputWidth,
                 outH: plan.outputHeight,
                 denoise: 0,
-                sharp: sharpNormDown * 0.45,
-                medClarity: 0,
+                warp: 0,
+                clarity: 0,
+                casSharp: sharpNormDown * 0.45,
                 contrast: contrastNormDown * 0.65,
                 antiRing: 0.45,
                 downscale: 1,
@@ -473,8 +579,9 @@ export function buildVideoEnhancementEngineScript(): string {
                 outW: plan.outputWidth,
                 outH: plan.outputHeight,
                 denoise: 0,
-                sharp: 0,
-                medClarity: 0,
+                warp: 0,
+                clarity: 0,
+                casSharp: 0,
                 contrast: 0,
                 antiRing: 0.48,
                 downscale: 0,
@@ -484,19 +591,23 @@ export function buildVideoEnhancementEngineScript(): string {
 
             const sharpScalar = Math.max(0, Math.min(1, (Number(state.sharpeningLevel) || 0) / 100));
             const contrastScalar = Math.max(0, Math.min(1, (Number(state.contrastLevel) || 0) / 100));
-            const perfMult = state.performanceMode === 'balanced' ? 0.90 : 1.0;
+            const perfMult = state.performanceMode === 'balanced' ? 0.92 : 1.0;
             const srcH = plan.sourceHeight || 720;
 
-            const baseDenoise = state.denoiseEnabled ? (srcH <= 540 ? 0.65 : srcH < 980 ? 0.48 : 0.34) : 0;
-            let baseSharp = sharpScalar * 1.60 * perfMult;
-            let baseMedClarity = sharpScalar * (srcH <= 540 ? 1.15 : 0.92) * perfMult;
+            const baseDenoise = state.denoiseEnabled ? (srcH <= 540 ? 0.72 : srcH < 980 ? 0.52 : 0.32) : 0;
+            let baseWarp = sharpScalar * perfMult * (srcH <= 540 ? 1.0 : srcH < 980 ? 0.85 : 0.60);
+            let baseClarity = sharpScalar * perfMult * (srcH <= 540 ? 0.92 : srcH < 980 ? 0.80 : 0.65);
+            let baseCasSharp = sharpScalar * perfMult;
             const baseContrast = contrastScalar;
-            const antiRing = srcH <= 540 ? 0.42 : 0.48;
+            const antiRing = srcH <= 540 ? 0.38 : 0.46;
 
             if (throttleLevel === 1) {
-              baseMedClarity *= 0.45;
+              baseClarity *= 0.60;
+              baseWarp *= 0.85;
             } else if (throttleLevel >= 2) {
-              baseMedClarity = 0;
+              baseClarity = 0;
+              baseWarp = 0;
+              baseCasSharp *= 0.75;
             }
 
             return {
@@ -504,8 +615,9 @@ export function buildVideoEnhancementEngineScript(): string {
               outW: plan.outputWidth,
               outH: plan.outputHeight,
               denoise: baseDenoise,
-              sharp: baseSharp,
-              medClarity: baseMedClarity,
+              warp: baseWarp,
+              clarity: baseClarity,
+              casSharp: baseCasSharp,
               contrast: baseContrast,
               antiRing,
               downscale: 0,
@@ -546,8 +658,8 @@ export function buildVideoEnhancementEngineScript(): string {
               if (use2dFallback && ctx2d) {
                 ctx2d.imageSmoothingEnabled = true;
                 ctx2d.imageSmoothingQuality = u.downscale ? 'low' : 'high';
-                const cBoost = 1 + u.contrast * 0.14 + u.sharp * 0.04;
-                const sBoost = 1 + u.contrast * 0.08;
+                const cBoost = 1 + u.contrast * 0.16 + u.casSharp * 0.05;
+                const sBoost = 1 + u.contrast * 0.10;
                 ctx2d.filter = state.enhancementEnabled
                   ? 'contrast(' + cBoost.toFixed(2) + ') saturate(' + sBoost.toFixed(2) + ')'
                   : 'none';
@@ -571,7 +683,7 @@ export function buildVideoEnhancementEngineScript(): string {
                 return { ok: true, drawMs: lastDrawMs };
               }
 
-              if (!ensureFbo(outW, outH)) {
+              if (!ensureFbos(outW, outH)) {
                 if (use2dFallback && ctx2d) {
                   ctx2d.imageSmoothingEnabled = true;
                   ctx2d.imageSmoothingQuality = u.downscale ? 'low' : 'high';
@@ -587,8 +699,8 @@ export function buildVideoEnhancementEngineScript(): string {
 
               if (glVao) gl.bindVertexArray(glVao);
 
-              // Pass 1: Catmull-Rom Bicubic Upscale + Spatial Denoise -> FBO
-              gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo);
+              // Pass 1: Catmull-Rom Bicubic Upscale + Bilateral Deblocking/Denoise -> FBO1
+              gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo1);
               gl.viewport(0, 0, outW, outH);
               gl.useProgram(glProg1);
               gl.activeTexture(gl.TEXTURE0);
@@ -603,22 +715,33 @@ export function buildVideoEnhancementEngineScript(): string {
               gl.uniform1f(glLoc1.uDownscale, u.downscale);
               gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-              // Pass 2: Unsharp Mask Convolution + Contrast/Definition + Live Split Divider -> Canvas
-              gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+              // Pass 2: Directional Edge Reconstruction (Shock-Warp) + Multi-Scale Local Clarity -> FBO2
+              gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo2);
               gl.viewport(0, 0, outW, outH);
               gl.useProgram(glProg2);
               gl.activeTexture(gl.TEXTURE0);
-              gl.bindTexture(gl.TEXTURE_2D, glFboTex);
+              gl.bindTexture(gl.TEXTURE_2D, glFbo1Tex);
               gl.uniform1i(glLoc2.uTex, 0);
-              gl.activeTexture(gl.TEXTURE1);
-              gl.bindTexture(gl.TEXTURE_2D, glTex);
-              gl.uniform1i(glLoc2.uRawTex, 1);
               gl.uniform2f(glLoc2.uSrcSize, natW, natH);
               gl.uniform2f(glLoc2.uDstSize, outW, outH);
-              gl.uniform1f(glLoc2.uSharp, u.sharp);
-              gl.uniform1f(glLoc2.uMedClarity, u.medClarity);
-              gl.uniform1f(glLoc2.uContrast, u.contrast);
-              gl.uniform1f(glLoc2.uSplitPos, u.splitPos);
+              gl.uniform1f(glLoc2.uWarp, u.warp);
+              gl.uniform1f(glLoc2.uClarity, u.clarity);
+              gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+              // Pass 3: FidelityFX CAS + Filmic Black-Floor & Selective Vibrance + Live A/B Split -> Canvas
+              gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+              gl.viewport(0, 0, outW, outH);
+              gl.useProgram(glProg3);
+              gl.activeTexture(gl.TEXTURE0);
+              gl.bindTexture(gl.TEXTURE_2D, glFbo2Tex);
+              gl.uniform1i(glLoc3.uTex, 0);
+              gl.activeTexture(gl.TEXTURE1);
+              gl.bindTexture(gl.TEXTURE_2D, glTex);
+              gl.uniform1i(glLoc3.uRawTex, 1);
+              gl.uniform2f(glLoc3.uDstSize, outW, outH);
+              gl.uniform1f(glLoc3.uCasSharp, u.casSharp);
+              gl.uniform1f(glLoc3.uContrast, u.contrast);
+              gl.uniform1f(glLoc3.uSplitPos, u.splitPos);
               gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
               if (glVao) gl.bindVertexArray(null);
@@ -702,7 +825,7 @@ export function buildVideoEnhancementEngineScript(): string {
 
           const evaluateExternalAiCapability = () => ({
             supported: false,
-            reason: 'Processamento em tempo real executado via WebGL2 (Catmull-Rom bicúbico + Unsharp Mask + redução de ruído espacial + contraste adaptativo).',
+            reason: 'Super-resolução WebGL2 em 3 passos (Catmull-Rom + Deblocking + Reconstrução Direcional de Bordas + Claridade Multi-Escala + FidelityFX CAS).',
           });
 
           const registerExternalFrameProcessor = (fn) => {

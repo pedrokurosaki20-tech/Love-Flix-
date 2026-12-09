@@ -76,8 +76,8 @@ export function buildVideoQualitySettingsScript(channelId: VideoChannelId): stri
             resolution: stored && stored.resolution ? normalizeResolution(stored.resolution) : (qNorm || 'auto'),
             enhancementEnabled: stored && typeof stored.enhancementEnabled === 'boolean' ? stored.enhancementEnabled : true,
             upscalingEnabled: stored && typeof stored.upscalingEnabled === 'boolean' ? stored.upscalingEnabled : true,
-            sharpeningLevel: stored && typeof stored.sharpeningLevel === 'number' ? clampPercent(stored.sharpeningLevel, 75) : 75,
-            contrastLevel: stored && typeof stored.contrastLevel === 'number' ? clampPercent(stored.contrastLevel, 48) : 48,
+            sharpeningLevel: stored && typeof stored.sharpeningLevel === 'number' ? clampPercent(stored.sharpeningLevel, 78) : 78,
+            contrastLevel: stored && typeof stored.contrastLevel === 'number' ? clampPercent(stored.contrastLevel, 58) : 58,
             denoiseEnabled: stored && typeof stored.denoiseEnabled === 'boolean' ? stored.denoiseEnabled : true,
             performanceMode: stored && stored.performanceMode ? normalizePerfMode(stored.performanceMode) : defaultPerf,
             compareMode: 'enhanced',
@@ -119,8 +119,8 @@ export function buildVideoQualitySettingsScript(channelId: VideoChannelId): stri
             if ('resolution' in patch) next.resolution = normalizeResolution(patch.resolution);
             if ('enhancementEnabled' in patch) next.enhancementEnabled = Boolean(patch.enhancementEnabled);
             if ('upscalingEnabled' in patch) next.upscalingEnabled = Boolean(patch.upscalingEnabled);
-            if ('sharpeningLevel' in patch) next.sharpeningLevel = clampPercent(patch.sharpeningLevel, 75);
-            if ('contrastLevel' in patch) next.contrastLevel = clampPercent(patch.contrastLevel, 48);
+            if ('sharpeningLevel' in patch) next.sharpeningLevel = clampPercent(patch.sharpeningLevel, 78);
+            if ('contrastLevel' in patch) next.contrastLevel = clampPercent(patch.contrastLevel, 58);
             if ('denoiseEnabled' in patch) next.denoiseEnabled = Boolean(patch.denoiseEnabled);
             if ('performanceMode' in patch) next.performanceMode = normalizePerfMode(patch.performanceMode);
             if ('compareMode' in patch) next.compareMode = normalizeCompareMode(patch.compareMode);
