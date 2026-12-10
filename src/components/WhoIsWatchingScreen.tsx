@@ -118,14 +118,45 @@ export const WhoIsWatchingScreen: React.FC = () => {
       return;
     }
 
-    // Leitura em base64 da foto da galeria
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setSelectedAvatarSrc(reader.result);
-      }
+      if (typeof reader.result !== 'string') return;
+      const rawDataUrl = reader.result;
+
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 160;
+          const maxSide = Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height);
+          if (!maxSide) {
+            setSelectedAvatarSrc(rawDataUrl);
+            return;
+          }
+          const scale = Math.min(1, maxDim / maxSide);
+          const targetW = Math.max(1, Math.round((img.naturalWidth || img.width) * scale));
+          const targetH = Math.max(1, Math.round((img.naturalHeight || img.height) * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            setSelectedAvatarSrc(rawDataUrl);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          const compressed = canvas.toDataURL('image/jpeg', 0.78);
+          setSelectedAvatarSrc(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+        } catch {
+          setSelectedAvatarSrc(rawDataUrl);
+        }
+      };
+      img.onerror = () => {
+        setSelectedAvatarSrc(rawDataUrl);
+      };
+      img.src = rawDataUrl;
     };
     reader.readAsDataURL(file);
+    e.target.value = '';
   };
 
   const handleProfileClick = (profile: UserProfileConfig) => {

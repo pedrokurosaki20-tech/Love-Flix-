@@ -75,9 +75,44 @@ ID DA SALA
 ❤️ Boas sessões começam com boas companhias.`;
 }
 
+function shouldPlayIntroForRoomContent(
+  media: { updatedAtMs?: number } | null | undefined,
+  playback:
+    | {
+        action?: string;
+        positionSec?: number;
+        paused?: boolean;
+        playbackRate?: number;
+        updatedAtMs?: number;
+      }
+    | null
+    | undefined,
+  isHost: boolean,
+  livePositionSec: number
+): boolean {
+  if (!media) return false;
+  const ageMs = media.updatedAtMs ? Math.max(0, Date.now() - media.updatedAtMs) : 0;
+
+  if (isHost) {
+    if (playback && playback.action && playback.action !== 'init' && livePositionSec >= 3) {
+      return false;
+    }
+    return livePositionSec < 10;
+  }
+
+  // Guest entering a room: skip the official intro if the host is already mid-playback
+  // or past the initial opening window. Only play when starting fresh together.
+  if (livePositionSec >= 4) return false;
+  if (playback && playback.action && playback.action !== 'init') {
+    return false;
+  }
+  if (ageMs > 12_000) return false;
+  return true;
+}
+
 export const SessaoFlixPage: React.FC = () => {
   const { route } = useNavigation();
-  const { profile, pushToast, updateProfile } = useUserData();
+  const { profile, pushToast, updateProfile, recordHistoryVisit } = useUserData();
   const preferredAudio: 'pt' | 'original' = profile.audioLanguage === 'original' ? 'original' : 'pt';
   const preferredSubtitles: 'auto' | 'always' | 'off' =
     profile.subtitlePreference === 'always' || profile.subtitlePreference === 'off'
@@ -427,9 +462,13 @@ export const SessaoFlixPage: React.FC = () => {
     isConnected && syncedMedia
       ? `${syncedMedia.mediaType}-${syncedMedia.tmdbId}-${syncedMedia.season || 0}-${syncedMedia.episode || 0}`
       : null;
-  const isIntroPendingForCurrentContent = Boolean(
-    currentRoomContentKey && lastIntroContentKeyRef.current !== currentRoomContentKey
+  const livePlaybackSecForIntro = syncedPlayback ? getLiveRoomPositionSec(syncedPlayback) : 0;
+  const shouldPlayIntroForCurrentContent = Boolean(
+    currentRoomContentKey &&
+      lastIntroContentKeyRef.current !== currentRoomContentKey &&
+      shouldPlayIntroForRoomContent(syncedMedia, syncedPlayback, isHost, livePlaybackSecForIntro)
   );
+  const isIntroPendingForCurrentContent = shouldPlayIntroForCurrentContent;
   const effectiveIsPlayingIntro = isPlayingIntro || isIntroPendingForCurrentContent;
 
   const notifyIframeIntroEnded = useCallback(() => {
@@ -500,16 +539,49 @@ export const SessaoFlixPage: React.FC = () => {
     const contentKey = `${syncedMedia.mediaType}-${syncedMedia.tmdbId}-${syncedMedia.season || 0}-${syncedMedia.episode || 0}`;
     if (lastIntroContentKeyRef.current !== contentKey) {
       lastIntroContentKeyRef.current = contentKey;
-      setIsPlayingIntro(true);
-      setIntroTimeRemaining(8);
-      setIsIntroMuted(false);
+      const liveNow = syncedPlayback ? getLiveRoomPositionSec(syncedPlayback) : 0;
+      if (shouldPlayIntroForRoomContent(syncedMedia, syncedPlayback, isHost, liveNow)) {
+        setIsPlayingIntro(true);
+        setIntroTimeRemaining(8);
+        setIsIntroMuted(false);
+      } else {
+        setIsPlayingIntro(false);
+      }
+
+      recordHistoryVisit(
+        {
+          id: syncedMedia.tmdbId,
+          media_type: syncedMedia.mediaType,
+          title: syncedMedia.mediaType === 'movie' ? syncedMedia.title : undefined,
+          name: syncedMedia.mediaType === 'tv' ? syncedMedia.title : undefined,
+          poster_path: syncedMedia.posterPath,
+          backdrop_path: syncedMedia.backdropPath,
+        },
+        'continuing',
+        syncedMedia.mediaType === 'tv' && syncedMedia.season && syncedMedia.episode
+          ? {
+              season: syncedMedia.season,
+              episode: syncedMedia.episode,
+              title: syncedMedia.episodeTitle || '',
+            }
+          : undefined
+      );
     }
   }, [
     isConnected,
+    isHost,
     syncedMedia?.tmdbId,
     syncedMedia?.mediaType,
     syncedMedia?.season,
     syncedMedia?.episode,
+    syncedMedia?.title,
+    syncedMedia?.posterPath,
+    syncedMedia?.backdropPath,
+    syncedMedia?.episodeTitle,
+    syncedMedia?.updatedAtMs,
+    syncedPlayback,
+    getLiveRoomPositionSec,
+    recordHistoryVisit,
   ]);
 
   // Notify preloaded Canal 1 iframe as soon as the official opening ends
@@ -1598,7 +1670,7 @@ export const SessaoFlixPage: React.FC = () => {
   } else if (waitIntroStreamKeyRef.current !== streamIdentityKey) {
     waitIntroStreamKeyRef.current = streamIdentityKey;
     waitIntroFlagRef.current = currentChannel === 1 && effectiveIsPlayingIntro;
-    const liveAtMount = !isHost && syncedPlayback ? getLiveRoomPositionSec(syncedPlayback) : 0;
+    const liveAtMount = syncedPlayback ? getLiveRoomPositionSec(syncedPlayback) : 0;
     initialStartAtRef.current = liveAtMount > 1.5 ? Math.floor(liveAtMount) : 0;
     initialPausedRef.current = Boolean(!isHost && syncedPlayback?.paused);
     initialRoomQualityRef.current = { key: streamIdentityKey, val: preferredQuality };

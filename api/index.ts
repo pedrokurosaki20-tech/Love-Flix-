@@ -6,7 +6,7 @@ export { registerApiRoutes };
 
 const vercelApiApp = express();
 vercelApiApp.disable('x-powered-by');
-vercelApiApp.use(express.json({ limit: '256kb' }));
+vercelApiApp.use(express.json({ limit: '1mb' }));
 vercelApiApp.use(filterTmdbMovieLists);
 registerApiRoutes(vercelApiApp);
 

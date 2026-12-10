@@ -1,87 +1,36 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { User as SupabaseUser } from '@supabase/supabase-js';
-import { STUDIO_AVATARS, type MediaType, type TMDBMediaItem } from '../types/tmdb';
+import { type MediaType, type TMDBMediaItem } from '../types/tmdb';
 import { resolveMediaType } from '../services/tmdb';
 import { LOVEFLIX_PRESET_AVATARS } from '../utils/avatars';
 import { supabase } from '../services/supabase';
+import {
+  decodeCompactMetadataSync,
+  fetchCloudAccountState,
+  mergeCloudAccountSnapshots,
+  parseIsoMs,
+  pushCloudAccountState,
+  type CloudAccountSnapshot,
+  type HistoryEntry,
+  type PlaybackProgressSlot,
+  type ProfileDataBucket,
+  type SavedMediaEntry,
+  type UserProfileConfig,
+} from '../services/userCloudSync';
 
-export interface SavedMediaEntry {
-  id: number;
-  media_type: 'movie' | 'tv';
-  title?: string;
-  name?: string;
-  original_title?: string;
-  original_name?: string;
-  poster_path: string | null;
-  backdrop_path: string | null;
-  release_date?: string;
-  first_air_date?: string;
-  vote_average?: number;
-  genre_ids?: number[];
-  origin_country?: string[];
-  original_language?: string;
-  addedAt: string;
-}
-
-export interface PlaybackProgressSlot {
-  positionSeconds: number;
-  durationSeconds: number;
-  updatedAt: string;
-}
-
-export interface HistoryEntry extends SavedMediaEntry {
-  visitedAt: string;
-  interactionType: 'viewed' | 'continuing' | 'completed';
-  trackedSeason?: number;
-  trackedEpisode?: number;
-  trackedEpisodeTitle?: string;
-  playbackProgress?: PlaybackProgressSlot | null;
-}
-
-export interface UserProfileConfig {
-  id: string; // ID único do perfil (ex: prof_user_pedro_1)
-  accountId: string; // ID da conta à qual pertence
-  name: string;
-  avatarSrc: string;
-  isPrimary?: boolean;
-  createdAt?: string;
-
-  // Preferências individuais do perfil
-  favoriteGenreIds: number[];
-  preferredLanguage: string;
-  autoplayHero: boolean;
-  compactCards: boolean;
-  accentPreset: 'classic' | 'vivid' | 'ruby';
-  audioLanguage?: 'pt' | 'original';
-  subtitlePreference?: 'auto' | 'always' | 'off';
-  playbackQuality?: 'auto' | '1080p' | '720p' | '480p' | '360p' | 'saver';
-  notificationsEnabled?: boolean;
-  themeAppearance?: 'dark' | 'contrast';
-  recommendationStyle?: 'history' | 'trending' | 'new';
-  contentRatingFilter?: 'all' | '16' | 'family';
-
-  // Detalhes da conta herdados ou específicos
-  phone?: string;
-  email?: string;
-  maskedPassword?: string;
-  paymentMethod?: string;
-  subscriptionPlan?: string;
-}
-
-export interface ProfileDataBucket {
-  profile: UserProfileConfig;
-  myList: SavedMediaEntry[];
-  favorites: SavedMediaEntry[];
-  watchLater: SavedMediaEntry[];
-  watched: SavedMediaEntry[];
-  history: HistoryEntry[];
-  recentSearches: string[];
-}
+export type {
+  SavedMediaEntry,
+  PlaybackProgressSlot,
+  HistoryEntry,
+  UserProfileConfig,
+  ProfileDataBucket,
+};
 
 interface StoredRootState {
   activeProfileId: string | null;
   isProfileLocked: boolean;
   profiles: Record<string, ProfileDataBucket>;
+  deletedProfiles?: Record<string, Record<string, number>>;
 }
 
 export interface UserAccount {
@@ -126,6 +75,7 @@ interface UserDataContextValue {
   // Autenticação & Sincronização de Conta
   isLoggedIn: boolean;
   isAuthReady: boolean;
+  isCloudReady: boolean;
   isPasswordRecovery: boolean;
   isConfirmedRedirectTab: boolean;
   dismissConfirmedRedirectTab: () => void;
@@ -308,6 +258,10 @@ function loadInitialState(): StoredRootState {
           activeProfileId: parsed.activeProfileId || null,
           isProfileLocked: false,
           profiles: Object.keys(migratedProfiles).length > 0 ? migratedProfiles : DEFAULT_PROFILES,
+          deletedProfiles:
+            parsed.deletedProfiles && typeof parsed.deletedProfiles === 'object'
+              ? parsed.deletedProfiles
+              : {},
         };
       }
     }
@@ -318,6 +272,7 @@ function loadInitialState(): StoredRootState {
     activeProfileId: null,
     isProfileLocked: false,
     profiles: DEFAULT_PROFILES,
+    deletedProfiles: {},
   };
 }
 
@@ -377,6 +332,7 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // Supabase owns credentials and the authenticated session; account secrets never live in localStorage.
   const [authUser, setAuthUser] = useState<SupabaseUser | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
+  const [hydratedAccountId, setHydratedAccountId] = useState<string | null>(null);
   const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
   const [isConfirmedRedirectTab, setIsConfirmedRedirectTab] = useState(false);
   const [pendingConfirmationState, setPendingConfirmationState] =
@@ -397,6 +353,150 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [showDnsWelcomePromptState, setShowDnsWelcomePromptState] = useState<boolean>(false);
   const [showDnsThankYouPrompt, setShowDnsThankYouPrompt] = useState<boolean>(false);
   const [isDnsFlowPendingReturn, setIsDnsFlowPendingReturn] = useState<boolean>(false);
+
+  const stateRef = useRef<StoredRootState>(state);
+  stateRef.current = state;
+  const authSessionRef = useRef<AuthSessionState>(authSession);
+  authSessionRef.current = authSession;
+  const accessTokenRef = useRef<string>('');
+  const hydratedAccountIdRef = useRef<string | null>(null);
+  const hydratingAccountPromiseRef = useRef<{ accountId: string; promise: Promise<void> } | null>(
+    null
+  );
+  const lastSyncedMetadataJsonRef = useRef<string | null>(null);
+  const cloudSyncDirtyRef = useRef<boolean>(false);
+  const syncPushTimerRef = useRef<number | null>(null);
+  const lastFocusPullAtRef = useRef<number>(0);
+
+  const commitState = useCallback(
+    (updater: (prev: StoredRootState) => StoredRootState): StoredRootState => {
+      const next = updater(stateRef.current);
+      stateRef.current = next;
+      setState(next);
+      return next;
+    },
+    []
+  );
+
+  const buildAccountSnapshotFromState = useCallback(
+    (rootState: StoredRootState, accountId: string): CloudAccountSnapshot => {
+      const accountProfilesMap: Record<string, ProfileDataBucket> = {};
+      let maxUpdatedAt = 0;
+      for (const [id, bucket] of Object.entries(rootState.profiles)) {
+        if (bucket.profile.accountId === accountId) {
+          accountProfilesMap[id] = bucket;
+          const lm = bucket.listMeta;
+          const bucketTs = Math.max(
+            parseIsoMs(bucket.profile.createdAt),
+            lm?.profileUpdatedAtMs || 0,
+            lm?.myListUpdatedAtMs || 0,
+            lm?.favoritesUpdatedAtMs || 0,
+            lm?.watchLaterUpdatedAtMs || 0,
+            lm?.watchedUpdatedAtMs || 0,
+            lm?.historyUpdatedAtMs || 0,
+            lm?.historyClearedAtMs || 0
+          );
+          if (bucketTs > maxUpdatedAt) maxUpdatedAt = bucketTs;
+        }
+      }
+      return {
+        version: 1,
+        accountId,
+        updatedAtMs: maxUpdatedAt || Date.now(),
+        profiles: accountProfilesMap,
+        deletedProfiles: rootState.deletedProfiles?.[accountId] || {},
+      };
+    },
+    []
+  );
+
+  const applyMergedAccountSnapshotToState = useCallback(
+    (accountId: string, incoming: CloudAccountSnapshot | null) => {
+      if (!incoming) return;
+      commitState((prev) => {
+        const localSnap = buildAccountSnapshotFromState(prev, accountId);
+        const merged = mergeCloudAccountSnapshots(localSnap, incoming, accountId);
+
+        const nextProfiles: Record<string, ProfileDataBucket> = {};
+        for (const [id, bucket] of Object.entries(prev.profiles)) {
+          if (bucket.profile.accountId !== accountId) {
+            nextProfiles[id] = bucket;
+          }
+        }
+        for (const [id, bucket] of Object.entries(merged.profiles)) {
+          nextProfiles[id] = bucket;
+        }
+
+        const nextActiveProfileId =
+          prev.activeProfileId && nextProfiles[prev.activeProfileId]
+            ? prev.activeProfileId
+            : null;
+
+        return {
+          ...prev,
+          activeProfileId: nextActiveProfileId,
+          profiles: nextProfiles,
+          deletedProfiles: {
+            ...(prev.deletedProfiles || {}),
+            [accountId]: merged.deletedProfiles,
+          },
+        };
+      });
+    },
+    [buildAccountSnapshotFromState, commitState]
+  );
+
+  const flushCloudSyncNow = useCallback(
+    async (options?: { keepalive?: boolean; force?: boolean; accountId?: string }) => {
+      const targetAccountId = options?.accountId || authSessionRef.current.activeAccountId;
+      if (!targetAccountId) return;
+      if (!options?.force && !cloudSyncDirtyRef.current) return;
+      if (hydratedAccountIdRef.current !== targetAccountId && !options?.force) return;
+
+      cloudSyncDirtyRef.current = false;
+      const snapshot = buildAccountSnapshotFromState(stateRef.current, targetAccountId);
+
+      const { mergedSnapshot, syncedMetadataJson } = await pushCloudAccountState({
+        accessToken: accessTokenRef.current,
+        snapshot,
+        keepalive: options?.keepalive,
+        syncMetadata: !options?.keepalive,
+        lastMetadataJson: lastSyncedMetadataJsonRef.current,
+      });
+
+      if (syncedMetadataJson) {
+        lastSyncedMetadataJsonRef.current = syncedMetadataJson;
+      }
+
+      if (mergedSnapshot && !options?.keepalive) {
+        const localCount = Object.keys(snapshot.profiles).length;
+        const mergedCount = Object.keys(mergedSnapshot.profiles).length;
+        if (mergedCount !== localCount || mergedSnapshot.updatedAtMs > snapshot.updatedAtMs) {
+          applyMergedAccountSnapshotToState(targetAccountId, mergedSnapshot);
+        }
+      }
+    },
+    [applyMergedAccountSnapshotToState, buildAccountSnapshotFromState]
+  );
+
+  const scheduleCloudPush = useCallback(
+    (delayMs = 400) => {
+      cloudSyncDirtyRef.current = true;
+      if (syncPushTimerRef.current !== null) {
+        window.clearTimeout(syncPushTimerRef.current);
+        syncPushTimerRef.current = null;
+      }
+      if (delayMs <= 0) {
+        void flushCloudSyncNow();
+        return;
+      }
+      syncPushTimerRef.current = window.setTimeout(() => {
+        syncPushTimerRef.current = null;
+        void flushCloudSyncNow();
+      }, delayMs);
+    },
+    [flushCloudSyncNow]
+  );
 
   const currentAccount = useMemo(() => {
     if (!authUser) return null;
@@ -426,13 +526,18 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       .map((b) => b.profile);
   }, [state.profiles, currentAccount]);
 
-  // Garante que toda conta possui pelo menos um perfil principal
+  const isCloudReady =
+    !authSession.isLoggedIn || hydratedAccountId === authSession.activeAccountId;
+
+  // Garante que toda conta possui pelo menos um perfil principal (somente após hidratação da nuvem)
   useEffect(() => {
-    if (!currentAccount) return;
+    if (!currentAccount || hydratedAccountId !== currentAccount.id) return;
     const existing = Object.values(state.profiles).filter(
       (b) => b.profile.accountId === currentAccount.id
     );
     if (existing.length === 0) {
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
       const defaultProfId = `prof_${currentAccount.id}_primary`;
       const initialBucket: ProfileDataBucket = {
         profile: {
@@ -441,6 +546,7 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           name: currentAccount.name,
           avatarSrc: currentAccount.avatarSrc || LOVEFLIX_PRESET_AVATARS[0].src,
           isPrimary: true,
+          createdAt: nowIso,
           favoriteGenreIds: [28, 878, 53, 18],
           preferredLanguage: 'pt-BR',
           autoplayHero: true,
@@ -457,18 +563,22 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         watched: [],
         history: [],
         recentSearches: [],
+        listMeta: {
+          profileUpdatedAtMs: nowMs,
+        },
       };
-      setState((prev) => ({
+      commitState((prev) => ({
         ...prev,
         profiles: {
           ...prev.profiles,
           [defaultProfId]: initialBucket,
         },
       }));
+      scheduleCloudPush(200);
     }
-  }, [currentAccount, state.profiles]);
+  }, [commitState, currentAccount, hydratedAccountId, scheduleCloudPush, state.profiles]);
 
-  // Persistência do estado principal
+  // Persistência local imediata
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -476,6 +586,56 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       // quota
     }
   }, [state]);
+
+  // Flush pendente ao sair/ocultar a aba e re-sincronização ao voltar ao foco
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        if (cloudSyncDirtyRef.current && authSession.activeAccountId) {
+          void flushCloudSyncNow({ keepalive: true });
+        }
+        return;
+      }
+      if (
+        document.visibilityState === 'visible' &&
+        authSession.isLoggedIn &&
+        authSession.activeAccountId &&
+        hydratedAccountIdRef.current === authSession.activeAccountId
+      ) {
+        const now = Date.now();
+        if (now - lastFocusPullAtRef.current < 10_000) return;
+        lastFocusPullAtRef.current = now;
+        void fetchCloudAccountState({
+          accountId: authSession.activeAccountId,
+          accessToken: accessTokenRef.current,
+          userMetadata: authUser?.user_metadata,
+        }).then((snap) => {
+          if (snap) {
+            applyMergedAccountSnapshotToState(authSession.activeAccountId, snap);
+          }
+        });
+      }
+    };
+
+    const handlePageHide = () => {
+      if (cloudSyncDirtyRef.current && authSession.activeAccountId) {
+        void flushCloudSyncNow({ keepalive: true });
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [
+    applyMergedAccountSnapshotToState,
+    authSession.activeAccountId,
+    authSession.isLoggedIn,
+    authUser?.user_metadata,
+    flushCloudSyncNow,
+  ]);
 
   // Determina se o perfil está ativo e selecionado nesta sessão
   const isProfileSelected = useMemo(() => {
@@ -633,21 +793,97 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     let active = true;
     let handoffSent = false;
 
-    const acceptSession = (user: SupabaseUser | null) => {
+    const hydrateAccountFromCloud = async (user: SupabaseUser, token: string) => {
+      const accountId = user.id;
+      if (hydratedAccountIdRef.current === accountId) return;
+      if (
+        hydratingAccountPromiseRef.current &&
+        hydratingAccountPromiseRef.current.accountId === accountId
+      ) {
+        return hydratingAccountPromiseRef.current.promise;
+      }
+
+      const promise = (async () => {
+        const metaRaw = user.user_metadata?.lf_sync_v1;
+        if (typeof metaRaw === 'string') {
+          lastSyncedMetadataJsonRef.current = metaRaw;
+        }
+        const metaSnap = decodeCompactMetadataSync(metaRaw, accountId);
+        if (metaSnap) {
+          applyMergedAccountSnapshotToState(accountId, metaSnap);
+        }
+
+        const cloudSnap = await fetchCloudAccountState({
+          accountId,
+          accessToken: token,
+          userMetadata: user.user_metadata,
+        });
+
+        if (!active) return;
+
+        if (cloudSnap) {
+          applyMergedAccountSnapshotToState(accountId, cloudSnap);
+        }
+
+        hydratedAccountIdRef.current = accountId;
+        setHydratedAccountId(accountId);
+
+        // Se existiam dados locais anteriores desta conta que ainda não estavam na nuvem, empurra-os agora
+        const localSnap = buildAccountSnapshotFromState(stateRef.current, accountId);
+        if (Object.keys(localSnap.profiles).length > 0) {
+          const merged = cloudSnap
+            ? mergeCloudAccountSnapshots(localSnap, cloudSnap, accountId)
+            : localSnap;
+          if (!cloudSnap || merged.updatedAtMs > cloudSnap.updatedAtMs) {
+            void pushCloudAccountState({
+              accessToken: token,
+              snapshot: merged,
+              syncMetadata: true,
+              lastMetadataJson: lastSyncedMetadataJsonRef.current,
+            }).then(({ syncedMetadataJson }) => {
+              if (syncedMetadataJson) {
+                lastSyncedMetadataJsonRef.current = syncedMetadataJson;
+              }
+            });
+          }
+        }
+      })().finally(() => {
+        if (hydratingAccountPromiseRef.current?.accountId === accountId) {
+          hydratingAccountPromiseRef.current = null;
+        }
+      });
+
+      hydratingAccountPromiseRef.current = { accountId, promise };
+      return promise;
+    };
+
+    const acceptSession = (user: SupabaseUser | null, accessToken = '') => {
+      accessTokenRef.current = accessToken;
       setAuthUser(user);
-      setAuthSession((previous) => ({
-        isLoggedIn: Boolean(user),
-        activeAccountId: user?.id || '',
-        activeProfileId:
-          user && previous.activeAccountId === user.id ? previous.activeProfileId : null,
-      }));
+      setAuthSession((previous) => {
+        const next: AuthSessionState = {
+          isLoggedIn: Boolean(user),
+          activeAccountId: user?.id || '',
+          activeProfileId:
+            user && previous.activeAccountId === user.id ? previous.activeProfileId : null,
+        };
+        authSessionRef.current = next;
+        return next;
+      });
+      if (!user) {
+        hydratedAccountIdRef.current = null;
+        setHydratedAccountId(null);
+        lastSyncedMetadataJsonRef.current = null;
+      } else {
+        void hydrateAccountFromCloud(user, accessToken);
+      }
     };
 
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
       if (!active) return;
-      acceptSession(session?.user || null);
+      acceptSession(session?.user || null, session?.access_token || '');
 
       if (event === 'PASSWORD_RECOVERY') {
         setIsPasswordRecovery(true);
@@ -718,7 +954,7 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
 
     void restoreSessionWithRetry()
-      .then(({ session, error }) => {
+      .then(async ({ session, error }) => {
         if (!active) return;
         if (error) {
           if (isRetryableNetworkAuthError(error)) {
@@ -729,8 +965,9 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             pushToast('Não foi possível restaurar sua sessão. Entre novamente.');
           }
         }
-        acceptSession(session?.user || null);
+        acceptSession(session?.user || null, session?.access_token || '');
         if (session?.user) {
+          await hydrateAccountFromCloud(session.user, session.access_token || '');
           maybeActivateDnsWelcomeForUser(
             session.user,
             Boolean(lfConfirmToken || callbackType === 'signup' || hasPkceCode)
@@ -762,7 +999,7 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           console.error('Unable to restore the Supabase session.', error);
           pushToast('Não foi possível restaurar sua sessão. Entre novamente.');
         }
-        acceptSession(null);
+        acceptSession(null, '');
       })
       .finally(() => {
         if (active) setIsAuthReady(true);
@@ -772,7 +1009,13 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       active = false;
       subscription.unsubscribe();
     };
-  }, [pushToast, savePendingConfirmation, maybeActivateDnsWelcomeForUser]);
+  }, [
+    applyMergedAccountSnapshotToState,
+    buildAccountSnapshotFromState,
+    pushToast,
+    savePendingConfirmation,
+    maybeActivateDnsWelcomeForUser,
+  ]);
 
   const openAuthModal = useCallback((mode: 'login' | 'register' = 'login') => {
     setAuthModalInitialMode(mode);
@@ -786,8 +1029,23 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // Atualizador imutável de dados do perfil selecionado
   const updateActiveBucket = useCallback(
     (updater: (bucket: ProfileDataBucket) => ProfileDataBucket) => {
-      setState((prev) => {
-        const targetId = authSession.activeProfileId || prev.activeProfileId || Object.keys(prev.profiles)[0];
+      commitState((prev) => {
+        const accountId = authSessionRef.current.activeAccountId;
+        const candidateId = authSessionRef.current.activeProfileId || prev.activeProfileId;
+        let targetId =
+          candidateId &&
+          prev.profiles[candidateId] &&
+          (!accountId || prev.profiles[candidateId].profile.accountId === accountId)
+            ? candidateId
+            : undefined;
+        if (!targetId && accountId) {
+          targetId = Object.keys(prev.profiles).find(
+            (id) => prev.profiles[id].profile.accountId === accountId
+          );
+        }
+        if (!targetId) {
+          targetId = Object.keys(prev.profiles)[0];
+        }
         if (!targetId || !prev.profiles[targetId]) return prev;
         const current = prev.profiles[targetId];
         return {
@@ -799,7 +1057,7 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         };
       });
     },
-    [authSession.activeProfileId]
+    [commitState]
   );
 
   // =========================================================================
@@ -819,8 +1077,9 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         activeAccountId: currentAccount.id,
         activeProfileId: profileId,
       };
+      authSessionRef.current = newSession;
       setAuthSession(newSession);
-      setState((prev) => ({
+      commitState((prev) => ({
         ...prev,
         activeProfileId: profileId,
         isProfileLocked: false,
@@ -828,7 +1087,7 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setProfileSwitcherOpen(false);
       pushToast(`Entrando como ${targetBucket.profile.name}`, 'accent');
     },
-    [currentAccount, state.profiles, pushToast]
+    [commitState, currentAccount, state.profiles, pushToast]
   );
 
   const unselectProfile = useCallback(() => {
@@ -838,12 +1097,13 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       activeAccountId: currentAccount.id,
       activeProfileId: null,
     };
+    authSessionRef.current = newSession;
     setAuthSession(newSession);
-    setState((prev) => ({
+    commitState((prev) => ({
       ...prev,
       activeProfileId: null,
     }));
-  }, [currentAccount]);
+  }, [commitState, currentAccount]);
 
   const switchProfile = selectProfile;
 
@@ -866,7 +1126,9 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         };
       }
 
-      const newProfileId = `prof_${currentAccount.id}_${Date.now()}`;
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const newProfileId = `prof_${currentAccount.id}_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
       const newBucket: ProfileDataBucket = {
         profile: {
           id: newProfileId,
@@ -879,7 +1141,7 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           autoplayHero: true,
           compactCards: false,
           accentPreset: 'classic',
-          createdAt: new Date().toISOString(),
+          createdAt: nowIso,
         },
         myList: [],
         favorites: [],
@@ -887,20 +1149,32 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         watched: [],
         history: [],
         recentSearches: [],
+        listMeta: {
+          profileUpdatedAtMs: nowMs,
+        },
       };
 
-      setState((prev) => ({
-        ...prev,
-        profiles: {
-          ...prev.profiles,
-          [newProfileId]: newBucket,
-        },
-      }));
+      commitState((prev) => {
+        const nextDeleted = { ...(prev.deletedProfiles?.[currentAccount.id] || {}) };
+        delete nextDeleted[newProfileId];
+        return {
+          ...prev,
+          profiles: {
+            ...prev.profiles,
+            [newProfileId]: newBucket,
+          },
+          deletedProfiles: {
+            ...(prev.deletedProfiles || {}),
+            [currentAccount.id]: nextDeleted,
+          },
+        };
+      });
 
+      scheduleCloudPush(0);
       pushToast(`Perfil "${cleanName}" criado com sucesso!`, 'accent');
       return { success: true };
     },
-    [currentAccount, state.profiles, pushToast]
+    [commitState, currentAccount, pushToast, scheduleCloudPush, state.profiles]
   );
 
   const createNewProfile = useCallback(
@@ -922,7 +1196,8 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { success: false, message: 'O nome do perfil não pode ficar vazio.' };
       }
 
-      setState((prev) => {
+      const nowMs = Date.now();
+      commitState((prev) => {
         const target = prev.profiles[profileId];
         if (!target) return prev;
         return {
@@ -936,15 +1211,20 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 name: cleanName,
                 avatarSrc: updates.avatarSrc || target.profile.avatarSrc,
               },
+              listMeta: {
+                ...(target.listMeta || {}),
+                profileUpdatedAtMs: nowMs,
+              },
             },
           },
         };
       });
 
+      scheduleCloudPush(0);
       pushToast('Perfil atualizado com sucesso!');
       return { success: true };
     },
-    [currentAccount, state.profiles, pushToast]
+    [commitState, currentAccount, pushToast, scheduleCloudPush, state.profiles]
   );
 
   const deleteAccountProfile = useCallback(
@@ -965,37 +1245,53 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       const deletedName = bucket.profile.name;
+      const nowMs = Date.now();
 
-      setState((prev) => {
+      commitState((prev) => {
         const nextProfiles = { ...prev.profiles };
         delete nextProfiles[profileId];
         return {
           ...prev,
           activeProfileId: prev.activeProfileId === profileId ? null : prev.activeProfileId,
           profiles: nextProfiles,
+          deletedProfiles: {
+            ...(prev.deletedProfiles || {}),
+            [currentAccount.id]: {
+              ...(prev.deletedProfiles?.[currentAccount.id] || {}),
+              [profileId]: nowMs,
+            },
+          },
         };
       });
 
       if (authSession.activeProfileId === profileId) {
         const newSession = { ...authSession, activeProfileId: null };
+        authSessionRef.current = newSession;
         setAuthSession(newSession);
       }
 
+      scheduleCloudPush(0);
       pushToast(`Perfil "${deletedName}" foi excluído.`);
       return { success: true };
     },
-    [currentAccount, state.profiles, authSession, pushToast]
+    [authSession, commitState, currentAccount, pushToast, scheduleCloudPush, state.profiles]
   );
 
   const updateProfile = useCallback(
     (updates: Partial<UserProfileConfig>) => {
+      const nowMs = Date.now();
       updateActiveBucket((bucket) => ({
         ...bucket,
         profile: { ...bucket.profile, ...updates },
+        listMeta: {
+          ...(bucket.listMeta || {}),
+          profileUpdatedAtMs: nowMs,
+        },
       }));
+      scheduleCloudPush(350);
       pushToast('Preferências do perfil salvas');
     },
-    [updateActiveBucket, pushToast]
+    [pushToast, scheduleCloudPush, updateActiveBucket]
   );
 
   // =========================================================================
@@ -1673,70 +1969,139 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const toggleMyList = useCallback(
     (item: TMDBMediaItem) => {
       const entry = createSavedEntry(item);
-      const exists = activeBucket.myList.some(
-        (x) => x.id === entry.id && x.media_type === entry.media_type
-      );
-      updateActiveBucket((bucket) => ({
-        ...bucket,
-        myList: exists
-          ? bucket.myList.filter((x) => !(x.id === entry.id && x.media_type === entry.media_type))
-          : [entry, ...bucket.myList],
-      }));
+      const itemKey = `${entry.media_type}:${entry.id}`;
+      const nowMs = Date.now();
+      updateActiveBucket((bucket) => {
+        const exists = bucket.myList.some(
+          (x) => x.id === entry.id && x.media_type === entry.media_type
+        );
+        const nextRemoved = { ...(bucket.listMeta?.removedMyList || {}) };
+        if (exists) {
+          nextRemoved[itemKey] = nowMs;
+        } else {
+          delete nextRemoved[itemKey];
+        }
+        return {
+          ...bucket,
+          myList: exists
+            ? bucket.myList.filter((x) => !(x.id === entry.id && x.media_type === entry.media_type))
+            : [entry, ...bucket.myList],
+          listMeta: {
+            ...(bucket.listMeta || {}),
+            myListUpdatedAtMs: nowMs,
+            removedMyList: nextRemoved,
+          },
+        };
+      });
+      scheduleCloudPush(350);
     },
-    [activeBucket.myList, updateActiveBucket]
+    [scheduleCloudPush, updateActiveBucket]
   );
 
   const toggleFavorite = useCallback(
     (item: TMDBMediaItem) => {
       const entry = createSavedEntry(item);
-      const exists = activeBucket.favorites.some(
-        (x) => x.id === entry.id && x.media_type === entry.media_type
-      );
-      updateActiveBucket((bucket) => ({
-        ...bucket,
-        favorites: exists
-          ? bucket.favorites.filter((x) => !(x.id === entry.id && x.media_type === entry.media_type))
-          : [entry, ...bucket.favorites],
-      }));
+      const itemKey = `${entry.media_type}:${entry.id}`;
+      const nowMs = Date.now();
+      updateActiveBucket((bucket) => {
+        const exists = bucket.favorites.some(
+          (x) => x.id === entry.id && x.media_type === entry.media_type
+        );
+        const nextRemoved = { ...(bucket.listMeta?.removedFavorites || {}) };
+        if (exists) {
+          nextRemoved[itemKey] = nowMs;
+        } else {
+          delete nextRemoved[itemKey];
+        }
+        return {
+          ...bucket,
+          favorites: exists
+            ? bucket.favorites.filter(
+                (x) => !(x.id === entry.id && x.media_type === entry.media_type)
+              )
+            : [entry, ...bucket.favorites],
+          listMeta: {
+            ...(bucket.listMeta || {}),
+            favoritesUpdatedAtMs: nowMs,
+            removedFavorites: nextRemoved,
+          },
+        };
+      });
+      scheduleCloudPush(350);
     },
-    [activeBucket.favorites, updateActiveBucket]
+    [scheduleCloudPush, updateActiveBucket]
   );
 
   const toggleWatchLater = useCallback(
     (item: TMDBMediaItem) => {
       const entry = createSavedEntry(item);
-      const exists = activeBucket.watchLater.some(
-        (x) => x.id === entry.id && x.media_type === entry.media_type
-      );
-      updateActiveBucket((bucket) => ({
-        ...bucket,
-        watchLater: exists
-          ? bucket.watchLater.filter((x) => !(x.id === entry.id && x.media_type === entry.media_type))
-          : [entry, ...bucket.watchLater],
-      }));
+      const itemKey = `${entry.media_type}:${entry.id}`;
+      const nowMs = Date.now();
+      updateActiveBucket((bucket) => {
+        const exists = bucket.watchLater.some(
+          (x) => x.id === entry.id && x.media_type === entry.media_type
+        );
+        const nextRemoved = { ...(bucket.listMeta?.removedWatchLater || {}) };
+        if (exists) {
+          nextRemoved[itemKey] = nowMs;
+        } else {
+          delete nextRemoved[itemKey];
+        }
+        return {
+          ...bucket,
+          watchLater: exists
+            ? bucket.watchLater.filter(
+                (x) => !(x.id === entry.id && x.media_type === entry.media_type)
+              )
+            : [entry, ...bucket.watchLater],
+          listMeta: {
+            ...(bucket.listMeta || {}),
+            watchLaterUpdatedAtMs: nowMs,
+            removedWatchLater: nextRemoved,
+          },
+        };
+      });
+      scheduleCloudPush(350);
     },
-    [activeBucket.watchLater, updateActiveBucket]
+    [scheduleCloudPush, updateActiveBucket]
   );
 
   const toggleWatched = useCallback(
     (item: TMDBMediaItem) => {
       const entry = createSavedEntry(item);
-      const exists = activeBucket.watched.some(
-        (x) => x.id === entry.id && x.media_type === entry.media_type
-      );
-      updateActiveBucket((bucket) => ({
-        ...bucket,
-        watched: exists
-          ? bucket.watched.filter((x) => !(x.id === entry.id && x.media_type === entry.media_type))
-          : [entry, ...bucket.watched],
-        history: bucket.history.map((h) =>
-          h.id === entry.id && h.media_type === entry.media_type
-            ? { ...h, interactionType: exists ? 'viewed' : 'completed' }
-            : h
-        ),
-      }));
+      const itemKey = `${entry.media_type}:${entry.id}`;
+      const nowMs = Date.now();
+      updateActiveBucket((bucket) => {
+        const exists = bucket.watched.some(
+          (x) => x.id === entry.id && x.media_type === entry.media_type
+        );
+        const nextRemoved = { ...(bucket.listMeta?.removedWatched || {}) };
+        if (exists) {
+          nextRemoved[itemKey] = nowMs;
+        } else {
+          delete nextRemoved[itemKey];
+        }
+        return {
+          ...bucket,
+          watched: exists
+            ? bucket.watched.filter((x) => !(x.id === entry.id && x.media_type === entry.media_type))
+            : [entry, ...bucket.watched],
+          history: bucket.history.map((h) =>
+            h.id === entry.id && h.media_type === entry.media_type
+              ? { ...h, interactionType: exists ? 'viewed' : 'completed' }
+              : h
+          ),
+          listMeta: {
+            ...(bucket.listMeta || {}),
+            watchedUpdatedAtMs: nowMs,
+            historyUpdatedAtMs: nowMs,
+            removedWatched: nextRemoved,
+          },
+        };
+      });
+      scheduleCloudPush(350);
     },
-    [activeBucket.watched, updateActiveBucket]
+    [scheduleCloudPush, updateActiveBucket]
   );
 
   const recordHistoryVisit = useCallback(
@@ -1746,9 +2111,13 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       episodeInfo?: { season: number; episode: number; title?: string }
     ) => {
       const base = createSavedEntry(item);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const itemKey = `${base.media_type}:${base.id}`;
       const entry: HistoryEntry = {
         ...base,
-        visitedAt: new Date().toISOString(),
+        addedAt: nowIso,
+        visitedAt: nowIso,
         interactionType,
         trackedSeason: episodeInfo?.season,
         trackedEpisode: episodeInfo?.episode,
@@ -1759,74 +2128,130 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const filtered = bucket.history.filter(
           (h) => !(h.id === entry.id && h.media_type === entry.media_type)
         );
+        const nextRemoved = { ...(bucket.listMeta?.removedHistory || {}) };
+        delete nextRemoved[itemKey];
         return {
           ...bucket,
           history: [entry, ...filtered].slice(0, 50),
+          listMeta: {
+            ...(bucket.listMeta || {}),
+            historyUpdatedAtMs: nowMs,
+            removedHistory: nextRemoved,
+          },
         };
       });
+      scheduleCloudPush(350);
     },
-    [updateActiveBucket]
+    [scheduleCloudPush, updateActiveBucket]
   );
 
   const removeFromHistory = useCallback(
     (id: number, mediaType: MediaType) => {
+      const itemKey = `${mediaType}:${id}`;
+      const nowMs = Date.now();
       updateActiveBucket((bucket) => ({
         ...bucket,
         history: bucket.history.filter((h) => !(h.id === id && h.media_type === mediaType)),
+        listMeta: {
+          ...(bucket.listMeta || {}),
+          historyUpdatedAtMs: nowMs,
+          removedHistory: {
+            ...(bucket.listMeta?.removedHistory || {}),
+            [itemKey]: nowMs,
+          },
+        },
       }));
+      scheduleCloudPush(350);
     },
-    [updateActiveBucket]
+    [scheduleCloudPush, updateActiveBucket]
   );
 
   const removeFromContinueWatching = useCallback(
     (id: number, mediaType: MediaType) => {
+      const itemKey = `${mediaType}:${id}`;
+      const nowMs = Date.now();
       updateActiveBucket((bucket) => ({
         ...bucket,
         history: bucket.history.filter((h) => !(h.id === id && h.media_type === mediaType)),
+        listMeta: {
+          ...(bucket.listMeta || {}),
+          historyUpdatedAtMs: nowMs,
+          removedHistory: {
+            ...(bucket.listMeta?.removedHistory || {}),
+            [itemKey]: nowMs,
+          },
+        },
       }));
+      scheduleCloudPush(350);
     },
-    [updateActiveBucket]
+    [scheduleCloudPush, updateActiveBucket]
   );
 
   const clearHistory = useCallback(() => {
+    const nowMs = Date.now();
     updateActiveBucket((bucket) => ({
       ...bucket,
       history: [],
+      listMeta: {
+        ...(bucket.listMeta || {}),
+        historyUpdatedAtMs: nowMs,
+        historyClearedAtMs: nowMs,
+      },
     }));
+    scheduleCloudPush(350);
     pushToast('Histórico do perfil limpo com sucesso');
-  }, [updateActiveBucket, pushToast]);
+  }, [pushToast, scheduleCloudPush, updateActiveBucket]);
 
   const addRecentSearch = useCallback(
     (term: string) => {
       const clean = term.trim();
       if (!clean) return;
+      const nowMs = Date.now();
       updateActiveBucket((bucket) => {
         const filtered = bucket.recentSearches.filter((s) => s.toLowerCase() !== clean.toLowerCase());
         return {
           ...bucket,
           recentSearches: [clean, ...filtered].slice(0, 10),
+          listMeta: {
+            ...(bucket.listMeta || {}),
+            recentSearchesUpdatedAtMs: nowMs,
+          },
         };
       });
+      scheduleCloudPush(800);
     },
-    [updateActiveBucket]
+    [scheduleCloudPush, updateActiveBucket]
   );
 
   const removeRecentSearch = useCallback(
     (term: string) => {
+      const nowMs = Date.now();
       updateActiveBucket((bucket) => ({
         ...bucket,
         recentSearches: bucket.recentSearches.filter((s) => s !== term),
+        listMeta: {
+          ...(bucket.listMeta || {}),
+          recentSearchesUpdatedAtMs: nowMs,
+        },
       }));
+      scheduleCloudPush(600);
     },
-    [updateActiveBucket]
+    [scheduleCloudPush, updateActiveBucket]
   );
 
   const clearRecentSearches = useCallback(() => {
+    const nowMs = Date.now();
     updateActiveBucket((bucket) => ({
       ...bucket,
       recentSearches: [],
+      listMeta: {
+        ...(bucket.listMeta || {}),
+        recentSearchesUpdatedAtMs: nowMs,
+        recentSearchesClearedAtMs: nowMs,
+      },
     }));
-  }, [updateActiveBucket]);
+    scheduleCloudPush(600);
+  }, [scheduleCloudPush, updateActiveBucket]);
 
   const continueWatching = useMemo(
     () => activeBucket.history.filter((h) => h.interactionType !== 'completed').slice(0, 20),
@@ -1881,6 +2306,7 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       isLoggedIn: authSession.isLoggedIn,
       isAuthReady,
+      isCloudReady,
       isPasswordRecovery,
       isConfirmedRedirectTab,
       dismissConfirmedRedirectTab,
@@ -1962,6 +2388,7 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateProfile,
       authSession.isLoggedIn,
       isAuthReady,
+      isCloudReady,
       isPasswordRecovery,
       isConfirmedRedirectTab,
       dismissConfirmedRedirectTab,

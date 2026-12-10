@@ -84,13 +84,14 @@ const AppWorkspace: React.FC = () => {
   const {
     isLoggedIn,
     isAuthReady,
+    isCloudReady,
     isProfileSelected,
     isPasswordRecovery,
     pendingEmailConfirmation,
   } = useUserData();
   const { isConnected, isPickerMode } = useExternalRoom();
 
-  if (!isAuthReady) {
+  if (!isAuthReady || !isCloudReady) {
     return (
       <div className="min-h-[100dvh] bg-[#080808] text-white flex items-center justify-center">
         <div className="font-display text-xl font-extrabold tracking-tight">

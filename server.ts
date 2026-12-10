@@ -21,7 +21,7 @@ async function startServer() {
     res.setHeader('Content-Security-Policy', 'frame-ancestors *');
     next();
   });
-  app.use(express.json({ limit: '256kb' }));
+  app.use(express.json({ limit: '1mb' }));
 
   const httpServer = http.createServer(app);
   attachExternalBridgeWebSocketServer(httpServer);

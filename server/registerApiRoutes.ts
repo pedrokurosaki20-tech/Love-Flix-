@@ -31,6 +31,7 @@ import {
 } from './cinemaFilter.js';
 import { registerAccountSecurityRoutes } from './accountSecurity.js';
 import { registerAuthHandoffRoutes } from './authHandoff.js';
+import { registerUserDataRoutes } from './userDataStore.js';
 
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
 
@@ -116,6 +117,7 @@ export function registerApiRoutes(app: Express): void {
       req.url.startsWith('/supercdn/') ||
       req.url.startsWith('/bridge/') ||
       req.url.startsWith('/account/contact-verification/') ||
+      req.url.startsWith('/account/user-data') ||
       req.url.startsWith('/auth/confirm-handoff/') ||
       req.url.startsWith('/supabase-proxy/') ||
       req.url === '/health' ||
@@ -129,6 +131,7 @@ export function registerApiRoutes(app: Express): void {
   registerExternalBridgeRoutes(app);
   registerAccountSecurityRoutes(app);
   registerAuthHandoffRoutes(app);
+  registerUserDataRoutes(app);
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const apiKey = process.env.TMDB_API_KEY || FALLBACK_SERVER_KEY;
