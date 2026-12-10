@@ -36,6 +36,7 @@ interface StoredConnectionConfig {
   externalWsUrl: string;
   sessionToken: string;
   isHost?: boolean;
+  hostPeerId?: string | null;
 }
 
 interface PresencePeerPayload {
@@ -335,6 +336,9 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const [reactions, setReactions] = useState<ReactionEvent[]>([]);
 
   const seqRef = useRef<number>(initialSnapshot?.seq || 0);
+  const hostPeerIdRef = useRef<string | null>(
+    initialConfig?.hostPeerId || initialSnapshot?.hostPeerId || null
+  );
   const clockOffsetMsRef = useRef<number>(0);
   const serverWsRef = useRef<WebSocket | null>(null);
   const externalWsRef = useRef<WebSocket | null>(null);
@@ -404,6 +408,7 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
     if (!syncedMedia && chatMessages.length === 0) return;
     const cachedSnapshot: ExternalRoomSnapshot = {
       roomId: config.roomId,
+      hostPeerId: hostPeerIdRef.current,
       seq: seqRef.current,
       serverNowMs: Date.now(),
       externalAppUrl: config.returnUrl || null,
@@ -441,6 +446,14 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
   const applyAuthoritativePlayback = useCallback(
     (incoming: ExternalRoomPlayback, notifySubscribers: boolean) => {
+      if (
+        hostPeerIdRef.current &&
+        incoming.actorId &&
+        incoming.actorId !== 'system' &&
+        incoming.actorId !== hostPeerIdRef.current
+      ) {
+        return;
+      }
       if (incoming.eventId && !markEventIdSeen(incoming.eventId) && notifySubscribers) {
         return;
       }
@@ -464,6 +477,14 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
   const applyAuthoritativeMedia = useCallback(
     (incoming: ExternalRoomMedia | null, actorId?: string) => {
+      if (
+        hostPeerIdRef.current &&
+        actorId &&
+        actorId !== 'system' &&
+        actorId !== hostPeerIdRef.current
+      ) {
+        return;
+      }
       setSyncedMedia((prev) => {
         const changed =
           Boolean(incoming) &&
@@ -503,6 +524,14 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
     (snapshot: ExternalRoomSnapshot, isInitial: boolean) => {
       const snapshotSeq = snapshot.seq || 0;
       if (snapshotSeq < seqRef.current && syncedMedia) return;
+
+      const snapshotHostPeerId =
+        snapshot.hostPeerId ||
+        snapshot.peers?.find((p) => p.isHost)?.peerId ||
+        null;
+      if (snapshotHostPeerId) {
+        hostPeerIdRef.current = snapshotHostPeerId;
+      }
 
       if (typeof snapshot.serverNowMs === 'number') {
         clockOffsetMsRef.current = Math.round(snapshot.serverNowMs - Date.now());
@@ -551,7 +580,10 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
       }
 
       if (snapshot.media) {
-        applyAuthoritativeMedia(snapshot.media, snapshot.playback?.actorId);
+        applyAuthoritativeMedia(
+          snapshot.media,
+          snapshotHostPeerId || snapshot.playback?.actorId || 'system'
+        );
       }
       if (snapshot.playback) {
         applyAuthoritativePlayback(snapshot.playback, !isInitial);
@@ -666,8 +698,11 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
           const { peers: pPeers, fallbackMedia } = extractPresencePeers(sbChannel);
           if (pPeers.length > 0 && fallbackMedia) {
             const now = Date.now();
+            const inferredHostId =
+              pPeers.find((p) => p.isHost)?.peerId || pPeers[0]?.peerId || null;
             finish({
               roomId,
+              hostPeerId: inferredHostId,
               seq: 1,
               serverNowMs: now,
               externalAppUrl: null,
@@ -819,14 +854,22 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
           }
 
           resolvedRoom = realtimeSnapshot;
-          // Hydrate current serverless backend instance in background if media is present
+          // Hydrate current serverless backend instance in background without hijacking host or resetting timestamp
           if (realtimeSnapshot.media) {
             const firstWelcome = (realtimeSnapshot.chatMessages || [])[0];
+            const preservedHostId =
+              realtimeSnapshot.hostPeerId ||
+              realtimeSnapshot.peers.find((p) => p.isHost)?.peerId ||
+              (realtimeSnapshot.playback?.actorId && realtimeSnapshot.playback.actorId !== 'system'
+                ? realtimeSnapshot.playback.actorId
+                : '') ||
+              'loveflix-host';
             void fetch(`/api/bridge/rooms/${encodeURIComponent(cleanRoomId)}/connect`, {
               method: 'POST',
               headers,
               body: JSON.stringify({
                 mode: 'create',
+                preserveHostPeerId: preservedHostId,
                 peerId,
                 peerName: activeName,
                 avatarSrc: profile?.avatarSrc,
@@ -843,6 +886,7 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
                   episodeTitle: realtimeSnapshot.media.episodeTitle,
                   channel: realtimeSnapshot.media.channel,
                 },
+                playback: realtimeSnapshot.playback,
                 initialMessage: firstWelcome?.text || undefined,
                 initialMessageId: firstWelcome?.id || undefined,
               }),
@@ -856,6 +900,16 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
         const resolvedReturnUrl =
           options.returnUrl?.trim() || resolvedRoom?.externalAppUrl || '';
+        const resolvedHostPeerId =
+          resolvedRoom?.hostPeerId ||
+          resolvedRoom?.peers?.find((p) => p.isHost)?.peerId ||
+          (mode === 'create' ? peerId : null);
+        const amHostInRoom =
+          mode === 'create' ||
+          Boolean(resolvedHostPeerId && resolvedHostPeerId === peerId);
+
+        hostPeerIdRef.current = resolvedHostPeerId;
+
         const nextConfig: StoredConnectionConfig = {
           roomId: cleanRoomId,
           pickerMode: Boolean(options.pickerMode),
@@ -863,7 +917,8 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
           webhookUrl: options.webhookUrl?.trim() || '',
           externalWsUrl: options.externalWsUrl?.trim() || '',
           sessionToken,
-          isHost: mode === 'create',
+          isHost: amHostInRoom,
+          hostPeerId: resolvedHostPeerId,
         };
 
         seqRef.current = 0;
@@ -952,6 +1007,7 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }
 
     configRef.current = null;
+    hostPeerIdRef.current = null;
     pendingChatMessagesRef.current = [];
     serverPeersRef.current = [];
     seenEventIdsRef.current.clear();
@@ -1293,11 +1349,15 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
           const current = latestRoomDataRef.current;
           if (!current.syncedMedia && current.chatMessages.length === 0) return;
 
+          const amHostNow = Boolean(
+            config.isHost && (!hostPeerIdRef.current || hostPeerIdRef.current === peerId)
+          );
+
           const sendSnapshot = () => {
             if (cancelled || !realtimeSubscribedRef.current) return;
             const d = latestRoomDataRef.current;
             const pb = d.syncedPlayback;
-            const hostLive = config.isHost ? livePlaybackGetterRef.current?.() : null;
+            const hostLive = amHostNow ? livePlaybackGetterRef.current?.() : null;
             const nowMs = Date.now();
             const livePb: ExternalRoomPlayback = hostLive
               ? {
@@ -1336,7 +1396,7 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
                   action: 'init',
                   seq: seqRef.current,
                   eventId: `snap-${nowMs}`,
-                  actorId: peerId,
+                  actorId: hostPeerIdRef.current || peerId,
                   actorName: d.profileName,
                   updatedAtMs: nowMs,
                 };
@@ -1348,6 +1408,7 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
                 targetPeerId: reqId,
                 snapshot: {
                   roomId: config.roomId,
+                  hostPeerId: hostPeerIdRef.current || (amHostNow ? peerId : null),
                   seq: seqRef.current,
                   serverNowMs: nowMs,
                   externalAppUrl: config.returnUrl || null,
@@ -1361,10 +1422,20 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
             });
           };
 
-          if (config.isHost) {
+          if (amHostNow) {
             sendSnapshot();
           } else {
-            setTimeout(sendSnapshot, 180);
+            // Only respond if no active host peer exists in presence/peer list
+            setTimeout(() => {
+              const hasActiveHost = latestRoomDataRef.current.peers.some(
+                (p) =>
+                  p.isHost ||
+                  (hostPeerIdRef.current && p.peerId === hostPeerIdRef.current)
+              );
+              if (!hasActiveHost) {
+                sendSnapshot();
+              }
+            }, 450);
           }
         })
         .on('broadcast', { event: 'room:snapshot' }, ({ payload }) => {
@@ -1386,6 +1457,14 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
             seq?: number;
             eventId?: string;
           };
+          if (
+            hostPeerIdRef.current &&
+            p.actorId &&
+            p.actorId !== 'system' &&
+            p.actorId !== hostPeerIdRef.current
+          ) {
+            return;
+          }
           if (p.eventId && !markEventIdSeen(p.eventId)) return;
           if (typeof p.seq === 'number') seqRef.current = Math.max(seqRef.current, p.seq);
           if (p.media) {
@@ -1398,6 +1477,14 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
         .on('broadcast', { event: 'playback:updated' }, ({ payload }) => {
           if (cancelled) return;
           const p = payload as { playback?: ExternalRoomPlayback; seq?: number };
+          if (
+            hostPeerIdRef.current &&
+            p.playback?.actorId &&
+            p.playback.actorId !== 'system' &&
+            p.playback.actorId !== hostPeerIdRef.current
+          ) {
+            return;
+          }
           if (typeof p.seq === 'number') seqRef.current = Math.max(seqRef.current, p.seq);
           if (p.playback) {
             applyAuthoritativePlayback(p.playback, true);
@@ -1453,7 +1540,10 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
               }
             }
 
-            if (!latestRoomDataRef.current.syncedMedia) {
+            const amHostNow = Boolean(
+              config.isHost && (!hostPeerIdRef.current || hostPeerIdRef.current === peerId)
+            );
+            if (!amHostNow || !latestRoomDataRef.current.syncedMedia) {
               void sbChannel.send({
                 type: 'broadcast',
                 event: 'room:request_snapshot',
@@ -1750,6 +1840,10 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
     async (selection: ExternalMediaSelectionInput): Promise<ExternalRoomMedia | null> => {
       const activeConfig = configRef.current;
       if (!activeConfig) return null;
+      const amHost = Boolean(
+        activeConfig.isHost && (!hostPeerIdRef.current || hostPeerIdRef.current === peerId)
+      );
+      if (!amHost && !activeConfig.pickerMode) return null;
       const eventId = `media-${peerId}-${Date.now()}`;
       const actorName = profile?.name || 'Love Flix';
 
@@ -1839,7 +1933,12 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
       paused: boolean;
       playbackRate?: number;
     }) => {
-      if (!config) return;
+      const activeConfig = configRef.current;
+      if (!activeConfig) return;
+      const amHost = Boolean(
+        activeConfig.isHost && (!hostPeerIdRef.current || hostPeerIdRef.current === peerId)
+      );
+      if (!amHost) return;
       const actorName = profile?.name || 'Love Flix';
       const eventId = `pb-${peerId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const playbackPayload = {
@@ -1875,16 +1974,16 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
         serverWsRef.current.send(
           JSON.stringify({
             type: 'playback:set',
-            roomId: config.roomId,
+            roomId: activeConfig.roomId,
             playback: playbackPayload,
           })
         );
       } else {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (config.sessionToken) {
-          headers['X-Bridge-Token'] = config.sessionToken;
+        if (activeConfig.sessionToken) {
+          headers['X-Bridge-Token'] = activeConfig.sessionToken;
         }
-        fetch(`/api/bridge/rooms/${encodeURIComponent(config.roomId)}/playback`, {
+        fetch(`/api/bridge/rooms/${encodeURIComponent(activeConfig.roomId)}/playback`, {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -1904,7 +2003,7 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
       postCrossWindowBridgeMessage({
         type: 'LOVEFLIX_ROOM_PLAYBACK',
-        roomId: config.roomId,
+        roomId: activeConfig.roomId,
         playback: optimistic,
       });
 
@@ -1912,13 +2011,13 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
         externalWsRef.current.send(
           JSON.stringify({
             type: 'loveflix:playback',
-            roomId: config.roomId,
+            roomId: activeConfig.roomId,
             playback: optimistic,
           })
         );
       }
     },
-    [config, markEventIdSeen, peerId, profile?.name]
+    [markEventIdSeen, peerId, profile?.name]
   );
 
   const subscribeRemotePlayback = useCallback((listener: RemotePlaybackListener) => {
@@ -1938,7 +2037,7 @@ export const ExternalRoomProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const value = useMemo<ExternalRoomContextValue>(
     () => ({
       peerId,
-      isHost: Boolean(config?.isHost),
+      isHost: Boolean(config?.isHost && (!hostPeerIdRef.current || hostPeerIdRef.current === peerId)),
       isConnected: Boolean(config?.roomId),
       isPickerMode: Boolean(config?.pickerMode),
       connecting,

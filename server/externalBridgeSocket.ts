@@ -7,6 +7,7 @@ import {
   bridgeRoomsStore,
   getOrCreateBridgeRoom,
   isBridgeAuthorized,
+  isRoomHostActor,
   isValidBridgeRoomId,
   loadBridgeRoom,
   persistBridgeRoom,
@@ -149,15 +150,17 @@ export function attachExternalBridgeWebSocketServer(httpServer: HttpServer): voi
             source,
             joinedAtMs: room.peers.get(peerId)?.joinedAtMs || now,
             lastSeenMs: now,
+            isHost: Boolean(room.hostPeerId && peerId === room.hostPeerId),
           });
           room.updatedAtMs = now;
           void persistBridgeRoom(room);
 
+          const serializedRoom = serializeBridgeRoom(room);
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(
               JSON.stringify({
                 type: 'room:snapshot',
-                room: serializeBridgeRoom(room),
+                room: serializedRoom,
               })
             );
           }
@@ -168,7 +171,7 @@ export function attachExternalBridgeWebSocketServer(httpServer: HttpServer): voi
               type: 'peer:joined',
               roomId,
               peer: room.peers.get(peerId),
-              peers: Array.from(room.peers.values()),
+              peers: serializedRoom.peers,
               serverNowMs: now,
             },
             peerId
@@ -206,6 +209,12 @@ export function attachExternalBridgeWebSocketServer(httpServer: HttpServer): voi
       }
 
       if (type === 'media:set' && msg.media && typeof msg.media === 'object') {
+        if (!isRoomHostActor(room, meta.peerId)) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'room:snapshot', room: serializeBridgeRoom(room) }));
+          }
+          return;
+        }
         void applyBridgeMediaUpdate({
           room,
           originUrl: meta.originUrl,
@@ -218,6 +227,12 @@ export function attachExternalBridgeWebSocketServer(httpServer: HttpServer): voi
       }
 
       if (type === 'playback:set' && msg.playback && typeof msg.playback === 'object') {
+        if (!isRoomHostActor(room, meta.peerId)) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'room:snapshot', room: serializeBridgeRoom(room) }));
+          }
+          return;
+        }
         applyBridgePlaybackUpdate({
           room,
           rawPlayback: msg.playback as Record<string, unknown>,

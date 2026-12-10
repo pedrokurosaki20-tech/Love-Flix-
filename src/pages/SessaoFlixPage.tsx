@@ -199,6 +199,8 @@ export const SessaoFlixPage: React.FC = () => {
     updatedAtMs: number;
   } | null>(null);
   const lastHostHeartbeatSentAtRef = useRef<number>(0);
+  const hasPublishedInitialHostPlaybackRef = useRef<boolean>(false);
+  const lastGuestCorrectionAtRef = useRef<number>(0);
   const suppressOutgoingSyncUntilRef = useRef<number>(0);
   const remoteNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chatNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -435,23 +437,26 @@ export const SessaoFlixPage: React.FC = () => {
     }
   }, []);
 
-  const pushRoomPlaybackToIframe = useCallback(() => {
-    if (!syncedPlayback || !iframeRef.current?.contentWindow) return;
-    const liveSec = getLiveRoomPositionSec(syncedPlayback);
-    if (liveSec > 1.2 || syncedPlayback.paused) {
-      suppressOutgoingSyncUntilRef.current = Date.now() + 900;
-      iframeRef.current.contentWindow.postMessage(
-        {
-          type: 'LOVEFLIX_PLAYER_COMMAND',
-          command: 'sync',
-          positionSec: liveSec,
-          paused: syncedPlayback.paused,
-          playbackRate: syncedPlayback.playbackRate || 1,
-        },
-        '*'
-      );
-    }
-  }, [getLiveRoomPositionSec, syncedPlayback]);
+  const pushRoomPlaybackToIframe = useCallback(
+    (force = false) => {
+      if (!syncedPlayback || !iframeRef.current?.contentWindow) return;
+      const liveSec = getLiveRoomPositionSec(syncedPlayback);
+      if (force || liveSec > 1.2 || syncedPlayback.paused) {
+        suppressOutgoingSyncUntilRef.current = Date.now() + 900;
+        iframeRef.current.contentWindow.postMessage(
+          {
+            type: 'LOVEFLIX_PLAYER_COMMAND',
+            command: 'sync',
+            positionSec: liveSec,
+            paused: syncedPlayback.paused,
+            playbackRate: syncedPlayback.playbackRate || 1,
+          },
+          '*'
+        );
+      }
+    },
+    [getLiveRoomPositionSec, syncedPlayback]
+  );
 
   const handleEndIntro = useCallback(() => {
     if (introVideoRef.current) {
@@ -463,8 +468,10 @@ export const SessaoFlixPage: React.FC = () => {
     }
     setIsPlayingIntro(false);
     notifyIframeIntroEnded();
-    pushRoomPlaybackToIframe();
-  }, [notifyIframeIntroEnded, pushRoomPlaybackToIframe]);
+    if (!isHost) {
+      pushRoomPlaybackToIframe(true);
+    }
+  }, [isHost, notifyIframeIntroEnded, pushRoomPlaybackToIframe]);
 
   const toggleIntroSound = useCallback(() => {
     if (introVideoRef.current) {
@@ -1005,10 +1012,10 @@ export const SessaoFlixPage: React.FC = () => {
     setChatInput('');
   };
 
-  // Switch channel inside active watch room (broadcasts to room)
+  // Switch channel inside active watch room (host-only broadcast to room)
   const handleSwitchRoomChannel = useCallback(
     async (nextChannel: 1 | 2 | 3) => {
-      if (!syncedMedia || nextChannel === currentChannel) return;
+      if (!isHost || !syncedMedia || nextChannel === currentChannel) return;
       setCurrentChannel(nextChannel);
       await syncMediaToExternalRoom({
         mediaType: syncedMedia.mediaType,
@@ -1023,7 +1030,7 @@ export const SessaoFlixPage: React.FC = () => {
         channel: nextChannel,
       });
     },
-    [currentChannel, effectiveRoomImdb, syncMediaToExternalRoom, syncedMedia]
+    [currentChannel, effectiveRoomImdb, isHost, syncMediaToExternalRoom, syncedMedia]
   );
 
   // Resolve IMDb ID for active room media if missing (ensures Canal 1 works identically)
@@ -1208,7 +1215,20 @@ export const SessaoFlixPage: React.FC = () => {
   useEffect(() => {
     hostLivePlaybackRef.current = null;
     lastHostHeartbeatSentAtRef.current = 0;
+    hasPublishedInitialHostPlaybackRef.current = false;
+    lastGuestCorrectionAtRef.current = 0;
   }, [roomId, syncedMedia?.tmdbId, syncedMedia?.season, syncedMedia?.episode]);
+
+  // Keep player guest lock state synchronized dynamically whenever host status changes
+  useEffect(() => {
+    if (!isConnected) return;
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: 'LOVEFLIX_SET_HOST_LOCK', locked: !isHost },
+        '*'
+      );
+    } catch {}
+  }, [isConnected, isHost]);
 
   // Register live authoritative playback getter for the host so joining peers receive exact host time
   useEffect(() => {
@@ -1290,6 +1310,10 @@ export const SessaoFlixPage: React.FC = () => {
           notifyIframeIntroEnded();
         }
         try {
+          iframeRef.current?.contentWindow?.postMessage(
+            { type: 'LOVEFLIX_SET_HOST_LOCK', locked: !isHost },
+            '*'
+          );
           const fsDoc = document as Document & { webkitFullscreenElement?: Element | null };
           const isFsNow = Boolean(
             isStageFullscreenRef.current ||
@@ -1316,7 +1340,7 @@ export const SessaoFlixPage: React.FC = () => {
 
       if (d.type === 'LOVEFLIX_PLAYER_READY' && iframeRef.current?.contentWindow) {
         if (!isHost && !effectiveIsPlayingIntro) {
-          pushRoomPlaybackToIframe();
+          pushRoomPlaybackToIframe(true);
         }
         return;
       }
@@ -1337,9 +1361,18 @@ export const SessaoFlixPage: React.FC = () => {
           const expectedSec = syncedPlayback ? getLiveRoomPositionSec(syncedPlayback) : 0;
           const drift = Math.abs(pos - expectedSec);
           const pausedMismatch = syncedPlayback ? syncedPlayback.paused !== paused : false;
-          if (
-            (drift > 2.2 || pausedMismatch) &&
-            Date.now() - lastHostHeartbeatSentAtRef.current > 4500
+          if (!hasPublishedInitialHostPlaybackRef.current) {
+            hasPublishedInitialHostPlaybackRef.current = true;
+            lastHostHeartbeatSentAtRef.current = Date.now();
+            syncPlaybackToExternalRoom({
+              action: 'sync',
+              positionSec: pos,
+              paused,
+              playbackRate: rate,
+            });
+          } else if (
+            (drift > 1.6 || pausedMismatch) &&
+            Date.now() - lastHostHeartbeatSentAtRef.current > 2500
           ) {
             lastHostHeartbeatSentAtRef.current = Date.now();
             syncPlaybackToExternalRoom({
@@ -1348,6 +1381,31 @@ export const SessaoFlixPage: React.FC = () => {
               paused,
               playbackRate: rate,
             });
+          }
+        } else if (!isHost && !effectiveIsPlayingIntro && syncedPlayback) {
+          const expectedSec = getLiveRoomPositionSec(syncedPlayback);
+          const expectedPaused = syncedPlayback.paused;
+          const expectedRate = syncedPlayback.playbackRate || 1;
+          const drift = Math.abs(pos - expectedSec);
+          const stateMismatch =
+            paused !== expectedPaused || Math.abs(rate - expectedRate) > 0.05;
+          if (
+            (stateMismatch || drift > 2.0) &&
+            Date.now() - lastGuestCorrectionAtRef.current > 1800 &&
+            iframeRef.current?.contentWindow
+          ) {
+            lastGuestCorrectionAtRef.current = Date.now();
+            suppressOutgoingSyncUntilRef.current = Date.now() + 1000;
+            iframeRef.current.contentWindow.postMessage(
+              {
+                type: 'LOVEFLIX_PLAYER_COMMAND',
+                command: 'sync',
+                positionSec: expectedSec,
+                paused: expectedPaused,
+                playbackRate: expectedRate,
+              },
+              '*'
+            );
           }
         }
         return;
@@ -1522,6 +1580,9 @@ export const SessaoFlixPage: React.FC = () => {
       if (initialPausedRef.current) {
         nativeParams.set('paused', '1');
       }
+      if (!isHost) {
+        nativeParams.set('guestLocked', '1');
+      }
       const rMeta = roomMediaMetaRef.current;
       const rTitle = rMeta.title || syncedMedia.title;
       const rSub =
@@ -1563,11 +1624,14 @@ export const SessaoFlixPage: React.FC = () => {
     if (currentChannel === 1 && waitIntroFlagRef.current) {
       streamParams.set('waitIntro', '1');
     }
-    if (currentChannel === 1 && initialStartAtRef.current > 0) {
+    if (initialStartAtRef.current > 0) {
       streamParams.set('startAt', String(initialStartAtRef.current));
     }
-    if (currentChannel === 1 && initialPausedRef.current) {
+    if (initialPausedRef.current) {
       streamParams.set('paused', '1');
+    }
+    if (!isHost) {
+      streamParams.set('guestLocked', '1');
     }
     const rMeta = roomMediaMetaRef.current;
     const rTitle = rMeta.title || syncedMedia.title;
@@ -1594,6 +1658,7 @@ export const SessaoFlixPage: React.FC = () => {
     preferredAudio,
     preferredSubtitles,
     roomInitialQuality,
+    isHost,
     isUsingCustomNativePlayer,
     nativeCapturedStream,
     useNativeRoomExtractor,
@@ -2124,21 +2189,22 @@ export const SessaoFlixPage: React.FC = () => {
                       >
                         Tentar Canal {currentChannel}
                       </button>
-                      {(activeRoomChannels || [])
-                        .filter((ch) => ch !== currentChannel)
-                        .map((ch) => (
-                          <button
-                            key={ch}
-                            type="button"
-                            onClick={() => {
-                              setNativeChannelFailed(false);
-                              void handleSwitchRoomChannel(ch);
-                            }}
-                            className="px-3.5 py-2 rounded-xl bg-[#1C1C1C] hover:bg-white/15 border border-white/15 text-xs font-bold text-white transition-colors cursor-pointer"
-                          >
-                            Ir para Canal {ch}
-                          </button>
-                        ))}
+                      {isHost &&
+                        (activeRoomChannels || [])
+                          .filter((ch) => ch !== currentChannel)
+                          .map((ch) => (
+                            <button
+                              key={ch}
+                              type="button"
+                              onClick={() => {
+                                setNativeChannelFailed(false);
+                                void handleSwitchRoomChannel(ch);
+                              }}
+                              className="px-3.5 py-2 rounded-xl bg-[#1C1C1C] hover:bg-white/15 border border-white/15 text-xs font-bold text-white transition-colors cursor-pointer"
+                            >
+                              Ir para Canal {ch}
+                            </button>
+                          ))}
                     </div>
                   </div>
                 </div>

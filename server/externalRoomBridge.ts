@@ -65,6 +65,7 @@ export interface BridgePeerInfo {
   source: 'loveflix' | 'external';
   joinedAtMs: number;
   lastSeenMs: number;
+  isHost?: boolean;
 }
 
 export interface BridgeChatMessage {
@@ -77,6 +78,7 @@ export interface BridgeChatMessage {
 
 export interface BridgeRoomRecord {
   roomId: string;
+  hostPeerId: string | null;
   media: BridgeMediaState | null;
   playback: BridgePlaybackState;
   webhookUrl: string | null;
@@ -336,6 +338,7 @@ function sanitizeAvatarSrc(raw: unknown): string | undefined {
 function buildEmptyBridgeRoom(roomId: string, now = Date.now()): BridgeRoomRecord {
   return {
     roomId,
+    hostPeerId: null,
     media: null,
     playback: {
       paused: true,
@@ -362,6 +365,7 @@ function buildEmptyBridgeRoom(roomId: string, now = Date.now()): BridgeRoomRecor
 function serializeRoomForPersistence(room: BridgeRoomRecord) {
   return {
     roomId: room.roomId,
+    hostPeerId: room.hostPeerId,
     media: room.media,
     playback: room.playback,
     webhookUrl: room.webhookUrl,
@@ -380,6 +384,10 @@ function hydrateRoomFromPersistence(raw: Record<string, unknown>): BridgeRoomRec
   if (!isValidBridgeRoomId(roomId)) return null;
   const now = Date.now();
   const base = buildEmptyBridgeRoom(roomId, Number(raw.createdAtMs) || now);
+  base.hostPeerId =
+    typeof raw.hostPeerId === 'string' && raw.hostPeerId.trim()
+      ? raw.hostPeerId.trim().slice(0, 64)
+      : null;
   base.media = (raw.media as BridgeMediaState | null) || null;
   if (raw.playback && typeof raw.playback === 'object') {
     base.playback = raw.playback as BridgePlaybackState;
@@ -394,7 +402,10 @@ function hydrateRoomFromPersistence(raw: Record<string, unknown>): BridgeRoomRec
       if (p && typeof p === 'object' && typeof (p as BridgePeerInfo).peerId === 'string') {
         const peer = p as BridgePeerInfo;
         if (now - (peer.lastSeenMs || 0) <= 120_000) {
-          base.peers.set(peer.peerId, peer);
+          base.peers.set(peer.peerId, {
+            ...peer,
+            isHost: Boolean(base.hostPeerId && peer.peerId === base.hostPeerId),
+          });
         }
       }
     }
@@ -507,10 +518,19 @@ export function computeLiveBridgePositionSec(
   return Math.max(0, playback.positionSec + elapsedSec * rate);
 }
 
+export function isRoomHostActor(room: BridgeRoomRecord, actorId?: string | null): boolean {
+  if (!room.hostPeerId) return true;
+  const clean = String(actorId || '').trim();
+  if (!clean) return false;
+  if (clean === 'system') return true;
+  return clean === room.hostPeerId;
+}
+
 export function serializeBridgeRoom(room: BridgeRoomRecord) {
   const now = Date.now();
   return {
     roomId: room.roomId,
+    hostPeerId: room.hostPeerId,
     seq: room.seq,
     serverNowMs: now,
     externalAppUrl: room.externalAppUrl,
@@ -521,7 +541,10 @@ export function serializeBridgeRoom(room: BridgeRoomRecord) {
       positionSec: Number(computeLiveBridgePositionSec(room.playback, now).toFixed(3)),
       updatedAtMs: now,
     },
-    peers: Array.from(room.peers.values()),
+    peers: Array.from(room.peers.values()).map((peer) => ({
+      ...peer,
+      isHost: Boolean(room.hostPeerId && peer.peerId === room.hostPeerId),
+    })),
     chatMessages: (room.chatMessages || []).slice(-50),
   };
 }
@@ -1103,6 +1126,21 @@ export function registerExternalBridgeRoutes(app: Express): void {
       const peerId = String(req.body?.peerId || '').trim().slice(0, 64);
       const peerName = String(req.body?.peerName || 'Sala Conectada').trim().slice(0, 40);
       const avatarSrc = sanitizeAvatarSrc(req.body?.avatarSrc);
+      const preserveHostPeerId =
+        typeof req.body?.preserveHostPeerId === 'string'
+          ? req.body.preserveHostPeerId.trim().slice(0, 64)
+          : '';
+
+      if (preserveHostPeerId) {
+        if (!room.hostPeerId) {
+          room.hostPeerId = preserveHostPeerId;
+        }
+      } else if (mode === 'create') {
+        room.hostPeerId = peerId || 'loveflix-host';
+      } else if (mode === 'auto' && !room.hostPeerId) {
+        room.hostPeerId = peerId || 'loveflix-host';
+      }
+
       if (peerId) {
         const now = Date.now();
         room.peers.set(peerId, {
@@ -1112,6 +1150,7 @@ export function registerExternalBridgeRoutes(app: Express): void {
           source: req.body?.source === 'external' ? 'external' : 'loveflix',
           joinedAtMs: room.peers.get(peerId)?.joinedAtMs || now,
           lastSeenMs: now,
+          isHost: Boolean(room.hostPeerId && peerId === room.hostPeerId),
         });
       }
 
@@ -1125,16 +1164,32 @@ export function registerExternalBridgeRoutes(app: Express): void {
           room,
           originUrl,
           rawMedia: req.body.media as Record<string, unknown>,
-          actorId: peerId || 'loveflix-host',
+          actorId: room.hostPeerId || peerId || 'loveflix-host',
           actorName: peerName,
           eventId: typeof req.body?.eventId === 'string' ? req.body.eventId : undefined,
         });
+
+        if (preserveHostPeerId && req.body?.playback && typeof req.body.playback === 'object') {
+          const rawPb = req.body.playback as Record<string, unknown>;
+          applyBridgePlaybackUpdate({
+            room,
+            rawPlayback: {
+              paused: Boolean(rawPb.paused),
+              positionSec: Math.max(0, Number(rawPb.positionSec) || 0),
+              playbackRate: Number(rawPb.playbackRate) || 1,
+              action: 'sync',
+              eventId: `hydrate-${roomId}-${Date.now()}`,
+            },
+            actorId: room.hostPeerId || preserveHostPeerId,
+            actorName: String(rawPb.actorName || peerName || 'Anfitrião'),
+          });
+        }
       }
 
       if (mode === 'create' && typeof req.body?.initialMessage === 'string' && req.body.initialMessage.trim()) {
         addChatMessageToBridgeRoom(room, {
           id: typeof req.body?.initialMessageId === 'string' ? req.body.initialMessageId : undefined,
-          peerId: peerId || 'loveflix-host',
+          peerId: room.hostPeerId || peerId || 'loveflix-host',
           name: peerName,
           text: req.body.initialMessage.trim(),
         });
@@ -1218,7 +1273,17 @@ export function registerExternalBridgeRoutes(app: Express): void {
           ? (req.body.media as Record<string, unknown>)
           : (req.body as Record<string, unknown>);
 
-      const actorId = String(req.body?.actorId || 'loveflix-user').slice(0, 64);
+      const actorId = String(req.body?.actorId || '').trim().slice(0, 64);
+      if (!isRoomHostActor(room, actorId)) {
+        res.status(403).json({
+          ok: false,
+          code: 'HOST_ONLY',
+          error: 'Apenas quem abriu a sala pode alterar o conteúdo.',
+          room: serializeBridgeRoom(room),
+        });
+        return;
+      }
+
       const actorName = String(req.body?.actorName || 'Love Flix').slice(0, 40);
       const originUrl = resolveRequestOrigin(req);
 
@@ -1226,7 +1291,7 @@ export function registerExternalBridgeRoutes(app: Express): void {
         room,
         originUrl,
         rawMedia,
-        actorId,
+        actorId: actorId || 'loveflix-user',
         actorName,
         eventId: typeof req.body?.eventId === 'string' ? req.body.eventId : undefined,
       });
@@ -1249,7 +1314,7 @@ export function registerExternalBridgeRoutes(app: Express): void {
     }
   });
 
-  // 5. Update Synced Playback (play, pause, seek / adiantar / retroceder, playbackRate)
+  // 5. Update Synced Playback (play, pause, seek / adiantar / retroceder, playbackRate — Host-only)
   app.post('/api/bridge/rooms/:roomId/playback', async (req: Request, res: Response) => {
     try {
       const roomId = String(req.params.roomId || '').trim().toUpperCase();
@@ -1265,7 +1330,17 @@ export function registerExternalBridgeRoutes(app: Express): void {
           ? (req.body.playback as Record<string, unknown>)
           : (req.body as Record<string, unknown>);
 
-      const actorId = String(req.body?.actorId || rawPlayback.actorId || 'peer').slice(0, 64);
+      const actorId = String(req.body?.actorId || rawPlayback.actorId || '').trim().slice(0, 64);
+      if (!isRoomHostActor(room, actorId)) {
+        res.status(403).json({
+          ok: false,
+          code: 'HOST_ONLY',
+          error: 'Apenas quem abriu a sala controla a reprodução.',
+          room: serializeBridgeRoom(room),
+        });
+        return;
+      }
+
       const actorName = String(req.body?.actorName || rawPlayback.actorName || 'Participante').slice(
         0,
         40
@@ -1274,7 +1349,7 @@ export function registerExternalBridgeRoutes(app: Express): void {
       applyBridgePlaybackUpdate({
         room,
         rawPlayback,
-        actorId,
+        actorId: actorId || 'peer',
         actorName,
       });
 

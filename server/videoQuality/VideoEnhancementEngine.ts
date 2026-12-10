@@ -591,7 +591,7 @@ export function buildVideoEnhancementEngineScript(): string {
 
             const sharpScalar = Math.max(0, Math.min(1, (Number(state.sharpeningLevel) || 0) / 100));
             const contrastScalar = Math.max(0, Math.min(1, (Number(state.contrastLevel) || 0) / 100));
-            const perfMult = state.performanceMode === 'balanced' ? 0.92 : 1.0;
+            const perfMult = (state.resolution === '1080p' || state.performanceMode === 'quality') ? 1.0 : 0.92;
             const srcH = plan.sourceHeight || 720;
 
             const baseDenoise = state.denoiseEnabled ? (srcH <= 540 ? 0.72 : srcH < 980 ? 0.52 : 0.32) : 0;

@@ -72,18 +72,22 @@ export function buildVideoQualitySettingsScript(channelId: VideoChannelId): stri
           const stored = readStored();
           const defaultPerf = detectDeviceDefaultPerfMode();
           const qNorm = queryResolution ? normalizeResolution(queryResolution) : null;
+          const selectedRes = stored && stored.resolution ? normalizeResolution(stored.resolution) : (qNorm || 'auto');
           const base = {
-            resolution: stored && stored.resolution ? normalizeResolution(stored.resolution) : (qNorm || 'auto'),
-            enhancementEnabled: stored && typeof stored.enhancementEnabled === 'boolean' ? stored.enhancementEnabled : true,
-            upscalingEnabled: stored && typeof stored.upscalingEnabled === 'boolean' ? stored.upscalingEnabled : true,
-            sharpeningLevel: stored && typeof stored.sharpeningLevel === 'number' ? clampPercent(stored.sharpeningLevel, 78) : 78,
-            contrastLevel: stored && typeof stored.contrastLevel === 'number' ? clampPercent(stored.contrastLevel, 58) : 58,
-            denoiseEnabled: stored && typeof stored.denoiseEnabled === 'boolean' ? stored.denoiseEnabled : true,
-            performanceMode: stored && stored.performanceMode ? normalizePerfMode(stored.performanceMode) : defaultPerf,
+            resolution: selectedRes,
+            enhancementEnabled: true,
+            upscalingEnabled: true,
+            sharpeningLevel: 78,
+            contrastLevel: 58,
+            denoiseEnabled: true,
+            performanceMode: selectedRes === '1080p' ? 'quality' : (stored && stored.performanceMode ? normalizePerfMode(stored.performanceMode) : defaultPerf),
             compareMode: 'enhanced',
           };
           if (qNorm && qNorm !== 'auto' && !stored) {
             base.resolution = qNorm;
+            if (qNorm === '1080p') {
+              base.performanceMode = 'quality';
+            }
           }
           return base;
         };

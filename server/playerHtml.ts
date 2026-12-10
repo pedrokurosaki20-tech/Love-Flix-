@@ -655,6 +655,18 @@ export function renderDirectVideoHtml(
       border-color: rgba(229, 9, 20, 0.45);
     }
 
+    .stage.guest-locked .center-play-pill,
+    .stage.guest-locked #playPauseBtn,
+    .stage.guest-locked #rew10Btn,
+    .stage.guest-locked #fwd10Btn,
+    .stage.guest-locked .scrubber-thumb {
+      display: none !important;
+    }
+    .stage.guest-locked .scrubber-wrap {
+      pointer-events: none !important;
+      cursor: default !important;
+    }
+
     /* Glassmorphic Configurações & Submenus Panel */
     .settings-panel {
       position: absolute;
@@ -1805,6 +1817,17 @@ export function renderDirectVideoHtml(
       let streamKindHint = '';
       let trimRevealDone = false;
       let applyingInternalTrimSeek = false;
+      let guestLocked = false;
+      const applyGuestLockState = (locked) => {
+        guestLocked = Boolean(locked);
+        if (stage) stage.classList.toggle('guest-locked', guestLocked);
+        if (settingsOpen && settingsView === 'speed' && guestLocked) {
+          settingsView = 'main';
+          renderSettingsBody();
+        } else if (settingsOpen && settingsView === 'main') {
+          renderSettingsBody();
+        }
+      };
       const syncMediaSurfaceOpacity = (val) => {
         video.style.opacity = val;
         if (renderCanvas) renderCanvas.style.opacity = val;
@@ -1816,6 +1839,9 @@ export function renderDirectVideoHtml(
         subPref = rawSubPref === 'always' || rawSubPref === 'off' ? rawSubPref : 'auto';
         qualityPref = normalizeQualityPref(initParams.get('qualityPref'));
         streamKindHint = (initParams.get('kind') || '').toLowerCase();
+        if (initParams.get('guestLocked') === '1' || initParams.get('guestLocked') === 'true') {
+          applyGuestLockState(true);
+        }
         const qTitle = initParams.get('title');
         const qSub = initParams.get('subtitle');
         const qPoster = initParams.get('poster');
@@ -2097,6 +2123,10 @@ export function renderDirectVideoHtml(
           if (settingsOpen && settingsView === 'screen') renderSettingsBody();
           return;
         }
+        if (d.type === 'LOVEFLIX_SET_HOST_LOCK') {
+          applyGuestLockState(Boolean(d.locked));
+          return;
+        }
         if (d.type === 'LOVEFLIX_SET_QUALITY') {
           if (typeof applyQualitySelection === 'function') {
             applyQualitySelection(d.qualityPref, false);
@@ -2227,23 +2257,6 @@ ${qualityEcosystemEnabled ? `
           if (!settingsOpen) return;
           if (settingsView === 'main' || settingsView === 'quality' || settingsView === 'info') {
             renderSettingsBody();
-          } else if (settingsView === 'enhancement') {
-            const diag = qualityManager.getDiagnosticReport();
-            const elSrc = document.getElementById('enhDiagSrc');
-            const elOut = document.getElementById('enhDiagOut');
-            const elNat = document.getElementById('enhDiagNat');
-            const elMet = document.getElementById('enhDiagMethod');
-            const elEng = document.getElementById('enhDiagEngine');
-            const statusEl = document.getElementById('enhancementStatusBanner');
-            if (elSrc) elSrc.textContent = diag.sourceText;
-            if (elOut) elOut.textContent = diag.outputText;
-            if (elNat) elNat.textContent = diag.nativeText;
-            if (elMet) elMet.textContent = diag.methodText;
-            if (elEng) elEng.textContent = diag.backendText + ' · ' + diag.framesProcessed + ' qdr (' + diag.lastDrawMs + 'ms)';
-            if (statusEl && plan) {
-              statusEl.className = 'status-banner' + (diag.corsBlocked ? ' warn' : '');
-              statusEl.textContent = (plan.noticeText || '') + ' · ' + diag.backendText + (diag.framesProcessed > 0 ? (' (' + diag.framesProcessed + ' quadros)') : '');
-            }
           }
         },
         onNotifyUser(msg) {
@@ -2313,13 +2326,6 @@ ${qualityEcosystemEnabled ? `
         if (qualityManager) return qualityManager.getSummaryLabel();
         const natH = video.videoHeight || 0;
         return natH > 0 ? (natH + 'p') : 'Automática';
-      };
-
-      const getCurrentEnhancementText = () => {
-        if (!qualityManager) return '';
-        const st = qualityManager.getState();
-        if (!st.enhancementEnabled && !st.upscalingEnabled) return 'Desativado';
-        return st.performanceMode === 'balanced' ? 'Equilibrado' : 'Qualidade';
       };
 
       const getCurrentSubText = () => {
@@ -2496,10 +2502,11 @@ ${qualityEcosystemEnabled ? `
           const items = [];
           if (qualityManager) {
             items.push({ id: 'quality', icon: ICON_HD, label: 'Qualidade', val: getCurrentQualityText(), highlight: true });
-            items.push({ id: 'enhancement', icon: ICON_GEAR, label: 'Aprimoramento', val: getCurrentEnhancementText() });
+          }
+          if (!guestLocked) {
+            items.push({ id: 'speed', icon: ICON_SPEED, label: 'Velocidade', val: String(video.playbackRate || 1) + 'x' });
           }
           items.push(
-            { id: 'speed', icon: ICON_SPEED, label: 'Velocidade', val: String(video.playbackRate || 1) + 'x' },
             { id: 'subtitles', icon: ICON_CC, label: 'Legendas', val: getCurrentSubText() },
             { id: 'audio', icon: ICON_VOL_ON, label: 'Áudio', val: getCurrentAudioText() },
             { id: 'screen', icon: ICON_SCREEN, label: 'Tela', val: getCurrentScreenText() },
@@ -2604,220 +2611,6 @@ ${qualityEcosystemEnabled ? `
             panelBody.appendChild(banner);
           }
 
-          const jumpBtn = document.createElement('button');
-          jumpBtn.type = 'button';
-          jumpBtn.className = 'menu-row';
-          jumpBtn.style.marginTop = '4px';
-          jumpBtn.innerHTML = '<span class="menu-row-left"><span class="menu-row-icon">' + ICON_GEAR + '</span><span class="menu-row-label">Aprimoramento, Nitidez e A/B</span></span><span class="menu-row-right"><span>' + getCurrentEnhancementText() + '</span>' + ICON_CHEVRON_RIGHT + '</span>';
-          jumpBtn.addEventListener('click', (ev) => {
-            ev.stopPropagation();
-            openSettingsView('enhancement');
-          });
-          panelBody.appendChild(jumpBtn);
-          return;
-        }
-
-        if (settingsView === 'enhancement' && qualityManager) {
-          panelHeaderIcon.innerHTML = ICON_GEAR;
-          panelHeaderIcon.className = 'panel-icon accent';
-          panelHeaderTitle.textContent = 'Aprimoramento (Canal ' + CHANNEL_ID + ')';
-
-          const st = qualityManager.getState();
-          const plan = qualityManager.getPlan();
-          const diag = qualityManager.getDiagnosticReport();
-
-          const abCard = document.createElement('div');
-          abCard.className = 'slider-card';
-          const abTitle = document.createElement('div');
-          abTitle.className = 'slider-head';
-          abTitle.textContent = 'Comparação ao vivo (A/B)';
-          const abGrid = document.createElement('div');
-          abGrid.className = 'ab-seg-grid';
-          [
-            { id: 'enhanced', label: 'Aprimorada' },
-            { id: 'split', label: 'Dividida A/B' },
-            { id: 'original', label: 'Original' },
-          ].forEach((cmp) => {
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.className = 'ab-seg-btn' + (st.compareMode === cmp.id ? ' selected' : '');
-            b.textContent = cmp.label;
-            b.addEventListener('click', (ev) => {
-              ev.stopPropagation();
-              qualityManager.updateSettings({ compareMode: cmp.id }, false, false);
-              renderSettingsBody();
-            });
-            abGrid.appendChild(b);
-          });
-          abCard.appendChild(abTitle);
-          abCard.appendChild(abGrid);
-          panelBody.appendChild(abCard);
-
-          const createToggleRow = (title, sub, isOn, onToggle) => {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'toggle-row';
-            const left = document.createElement('span');
-            left.className = 'toggle-text';
-            const tSpan = document.createElement('span');
-            tSpan.className = 'toggle-title';
-            tSpan.textContent = title;
-            const sSpan = document.createElement('span');
-            sSpan.className = 'toggle-sub';
-            sSpan.textContent = sub;
-            left.appendChild(tSpan);
-            left.appendChild(sSpan);
-            const sw = document.createElement('span');
-            sw.className = 'switch-track' + (isOn ? ' on' : '');
-            const th = document.createElement('span');
-            th.className = 'switch-thumb';
-            sw.appendChild(th);
-            btn.appendChild(left);
-            btn.appendChild(sw);
-            btn.addEventListener('click', (ev) => {
-              ev.stopPropagation();
-              onToggle();
-              renderSettingsBody();
-            });
-            return btn;
-          };
-
-          panelBody.appendChild(
-            createToggleRow(
-              'Aprimoramento de imagem',
-              'Shaders WebGL2 em tempo real de nitidez, contraste e ruído',
-              st.enhancementEnabled,
-              () => qualityManager.updateSettings({ enhancementEnabled: !st.enhancementEnabled }, true, false)
-            )
-          );
-
-          panelBody.appendChild(
-            createToggleRow(
-              'Upscaling até 1080p',
-              'Interpolação bicúbica Catmull-Rom para fontes abaixo de 1080p',
-              st.upscalingEnabled,
-              () => qualityManager.updateSettings({ upscalingEnabled: !st.upscalingEnabled }, true, false)
-            )
-          );
-
-          const makeSliderCard = (label, valId, currentVal, disabled, onInputVal) => {
-            const card = document.createElement('div');
-            card.className = 'slider-card';
-            const sHead = document.createElement('div');
-            sHead.className = 'slider-head';
-            const sLbl = document.createElement('span');
-            sLbl.textContent = label;
-            const sVal = document.createElement('span');
-            sVal.id = valId;
-            sVal.className = 'slider-val';
-            sVal.textContent = disabled ? 'Desativada' : (currentVal + '%');
-            sHead.appendChild(sLbl);
-            sHead.appendChild(sVal);
-
-            const rangeInput = document.createElement('input');
-            rangeInput.type = 'range';
-            rangeInput.className = 'sharp-range';
-            rangeInput.min = '0';
-            rangeInput.max = '100';
-            rangeInput.step = '2';
-            rangeInput.value = String(currentVal);
-            rangeInput.disabled = disabled;
-            rangeInput.addEventListener('click', (ev) => ev.stopPropagation());
-            rangeInput.addEventListener('input', (ev) => {
-              ev.stopPropagation();
-              const val = Number(rangeInput.value);
-              sVal.textContent = val + '%';
-              onInputVal(val);
-            });
-
-            card.appendChild(sHead);
-            card.appendChild(rangeInput);
-            return card;
-          };
-
-          panelBody.appendChild(
-            makeSliderCard(
-              'Nitidez (Sharpening)',
-              'sharpValueLabel',
-              st.sharpeningLevel,
-              !st.enhancementEnabled,
-              (val) => qualityManager.updateSettings({ sharpeningLevel: val }, false, false)
-            )
-          );
-
-          panelBody.appendChild(
-            makeSliderCard(
-              'Contraste e definição',
-              'contrastValueLabel',
-              st.contrastLevel,
-              !st.enhancementEnabled,
-              (val) => qualityManager.updateSettings({ contrastLevel: val }, false, false)
-            )
-          );
-
-          panelBody.appendChild(
-            createToggleRow(
-              'Redução de ruído',
-              'Filtro bilateral preservando bordas e contornos',
-              st.denoiseEnabled,
-              () => qualityManager.updateSettings({ denoiseEnabled: !st.denoiseEnabled }, true, false)
-            )
-          );
-
-          const modeCard = document.createElement('div');
-          modeCard.className = 'slider-card';
-          const modeTitle = document.createElement('div');
-          modeTitle.className = 'slider-head';
-          modeTitle.textContent = 'Modo de desempenho';
-          const modeGrid = document.createElement('div');
-          modeGrid.className = 'mode-grid';
-
-          const mkModeBtn = (id, label, sub) => {
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.className = 'mode-btn' + (st.performanceMode === id ? ' selected' : '');
-            b.innerHTML = '<span>' + label + '</span><span class="mode-btn-sub">' + sub + '</span>';
-            b.addEventListener('click', (ev) => {
-              ev.stopPropagation();
-              qualityManager.updateSettings({ performanceMode: id }, true, false);
-              renderSettingsBody();
-            });
-            return b;
-          };
-          modeGrid.appendChild(mkModeBtn('balanced', 'Equilibrado', 'Fluidez e menor GPU'));
-          modeGrid.appendChild(mkModeBtn('quality', 'Qualidade', 'Máxima definição'));
-          modeCard.appendChild(modeTitle);
-          modeCard.appendChild(modeGrid);
-          panelBody.appendChild(modeCard);
-
-          const enhDiag = document.createElement('div');
-          enhDiag.className = 'diag-card';
-          const mkEnhRow = (k, valId, v) => {
-            const r = document.createElement('div');
-            r.className = 'diag-row';
-            const kEl = document.createElement('span');
-            kEl.className = 'diag-k';
-            kEl.textContent = k;
-            const vEl = document.createElement('span');
-            vEl.id = valId;
-            vEl.className = 'diag-v';
-            vEl.textContent = v;
-            r.appendChild(kEl);
-            r.appendChild(vEl);
-            return r;
-          };
-          enhDiag.appendChild(mkEnhRow('Fonte original', 'enhDiagSrc', diag.sourceText));
-          enhDiag.appendChild(mkEnhRow('Saída processada', 'enhDiagOut', diag.outputText));
-          enhDiag.appendChild(mkEnhRow('Nativas na fonte', 'enhDiagNat', diag.nativeText));
-          enhDiag.appendChild(mkEnhRow('Método', 'enhDiagMethod', diag.methodText));
-          enhDiag.appendChild(mkEnhRow('Motor / Quadros', 'enhDiagEngine', diag.backendText + ' · ' + diag.framesProcessed + ' qdr (' + diag.lastDrawMs + 'ms)'));
-          panelBody.appendChild(enhDiag);
-
-          const banner = document.createElement('div');
-          banner.id = 'enhancementStatusBanner';
-          banner.className = 'status-banner' + (diag.corsBlocked ? ' warn' : '');
-          banner.textContent = (plan && plan.noticeText ? (plan.noticeText + ' · ') : '') + diag.backendText + (diag.framesProcessed > 0 ? (' (' + diag.framesProcessed + ' quadros)') : '');
-          panelBody.appendChild(banner);
           return;
         }
 
@@ -3056,7 +2849,16 @@ ${qualityEcosystemEnabled ? `
         }
       };
 
+      const notifyHostControlOnly = () => {
+        flashHud(hudFlashCenter, 'Apenas quem abriu a sala controla o vídeo');
+        bumpControls();
+      };
+
       const togglePlayPause = () => {
+        if (guestLocked) {
+          notifyHostControlOnly();
+          return;
+        }
         if (video.paused || gatePaused) {
           userPaused = false;
           safePlay();
@@ -3071,6 +2873,10 @@ ${qualityEcosystemEnabled ? `
       };
 
       const seekRelative = (deltaSec) => {
+        if (guestLocked) {
+          notifyHostControlOnly();
+          return;
+        }
         const trim = getEffectiveTrimStart();
         const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
         const base = Math.max(trim, video.currentTime || trim);
@@ -3213,6 +3019,10 @@ ${qualityEcosystemEnabled ? `
 
       scrubberWrap.addEventListener('pointerdown', (ev) => {
         ev.stopPropagation();
+        if (guestLocked) {
+          notifyHostControlOnly();
+          return;
+        }
         isSeekingScrubber = true;
         scrubberWrap.classList.add('dragging');
         if (scrubberWrap.setPointerCapture) {
@@ -3222,12 +3032,12 @@ ${qualityEcosystemEnabled ? `
         setControlsVisible(true, false);
       });
       scrubberWrap.addEventListener('pointermove', (ev) => {
-        if (!isSeekingScrubber) return;
+        if (!isSeekingScrubber || guestLocked) return;
         ev.stopPropagation();
         seekFromClientX(ev.clientX, false);
       });
       const finishScrub = (ev) => {
-        if (!isSeekingScrubber) return;
+        if (!isSeekingScrubber || guestLocked) return;
         ev.stopPropagation();
         isSeekingScrubber = false;
         scrubberWrap.classList.remove('dragging');
@@ -3285,7 +3095,7 @@ ${qualityEcosystemEnabled ? `
         const relX = rect.width ? (ev.clientX - rect.left) / rect.width : 0.5;
 
         if (isTouchLike) {
-          if (now - lastTapAt < 280 && Math.abs(ev.clientX - lastTapX) < 90) {
+          if (!guestLocked && now - lastTapAt < 280 && Math.abs(ev.clientX - lastTapX) < 90) {
             clearTimeout(singleTapTimer);
             lastTapAt = 0;
             if (relX < 0.38) {
@@ -3302,7 +3112,9 @@ ${qualityEcosystemEnabled ? `
           clearTimeout(singleTapTimer);
           singleTapTimer = setTimeout(() => {
             setControlsVisible(!controlsVisible, true);
-          }, 220);
+          }, guestLocked ? 30 : 220);
+        } else if (guestLocked) {
+          setControlsVisible(!controlsVisible, true);
         } else {
           togglePlayPause();
         }
@@ -3730,7 +3542,7 @@ ${qualityEcosystemEnabled ? `
         checkNativeVideoFrameHealth();
         checkNativeAudioHealth();
         const now = Date.now();
-        if (now - lastReportedTimeAt > 2000) {
+        if (now - lastReportedTimeAt > 1000) {
           lastReportedTimeAt = now;
           postToParent({
             type: 'LOVEFLIX_PLAYER_TIME',
@@ -3750,6 +3562,15 @@ ${qualityEcosystemEnabled ? `
         updateControlIcons();
         if (!gatePaused) {
           hideSpinner();
+        }
+        if (!holdingForIntro && !gatePaused) {
+          lastReportedTimeAt = Date.now();
+          postToParent({
+            type: 'LOVEFLIX_PLAYER_TIME',
+            positionSec: toLogicalTime(video.currentTime || 0),
+            paused: false,
+            playbackRate: video.playbackRate || 1,
+          });
         }
         checkNativeVideoFrameHealth();
         checkNativeAudioHealth();
@@ -4072,7 +3893,7 @@ ${qualityEcosystemEnabled ? `
         hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
           applyPreferredQualityCap();
           applyPreferredAudioTrack();
-          if (settingsOpen && (settingsView === 'main' || settingsView === 'quality' || settingsView === 'enhancement' || settingsView === 'audio')) {
+          if (settingsOpen && (settingsView === 'main' || settingsView === 'quality' || settingsView === 'audio')) {
             renderSettingsBody();
           }
           safePlay();

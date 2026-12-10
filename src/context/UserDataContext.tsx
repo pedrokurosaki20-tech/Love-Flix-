@@ -531,18 +531,10 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   const setShowDnsWelcomePrompt = useCallback(
-    (show: boolean) => {
-      setShowDnsWelcomePromptState(show);
-      if (!show && authUser?.id) {
-        try {
-          localStorage.setItem(`${DNS_SEEN_PREFIX}${authUser.id}`, '1');
-          localStorage.removeItem(DNS_PENDING_EMAIL_KEY);
-        } catch {
-          // ignore
-        }
-      }
+    (_show: boolean) => {
+      setShowDnsWelcomePromptState(false);
     },
-    [authUser?.id]
+    []
   );
 
   const savePendingConfirmation = useCallback(
@@ -574,26 +566,8 @@ export const UserDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   const maybeActivateDnsWelcomeForUser = useCallback(
-    (user: SupabaseUser | null, forceFromConfirm = false) => {
-      if (!user) return;
-      try {
-        const userEmail = (user.email || '').trim().toLowerCase();
-        const pendingDnsEmail = (localStorage.getItem(DNS_PENDING_EMAIL_KEY) || '')
-          .trim()
-          .toLowerCase();
-        const alreadySeen = Boolean(localStorage.getItem(`${DNS_SEEN_PREFIX}${user.id}`));
-        const createdMs = Date.parse(user.created_at || '');
-        const isBrandNewAccount =
-          Number.isFinite(createdMs) && Date.now() - createdMs < 24 * 60 * 60 * 1000;
-
-        if (!alreadySeen && (forceFromConfirm || (userEmail && pendingDnsEmail === userEmail) || isBrandNewAccount)) {
-          setShowDnsWelcomePromptState(true);
-        }
-      } catch {
-        if (forceFromConfirm) {
-          setShowDnsWelcomePromptState(true);
-        }
-      }
+    (_user: SupabaseUser | null, _forceFromConfirm = false) => {
+      // Cards de aviso DNS removidos permanentemente da plataforma
     },
     []
   );

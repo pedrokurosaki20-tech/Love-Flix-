@@ -77,6 +77,7 @@ export interface ReactionEvent {
 
 export interface ExternalRoomSnapshot {
   roomId: string;
+  hostPeerId?: string | null;
   seq: number;
   serverNowMs: number;
   externalAppUrl: string | null;

@@ -54,6 +54,7 @@ export const StreamingPlayerModal: React.FC = () => {
   } = useNavigation();
 
   const {
+    isHost,
     isConnected: isRoomConnected,
     isPickerMode,
     returnUrl,
@@ -676,6 +677,12 @@ export const StreamingPlayerModal: React.FC = () => {
           notifyIframeIntroEnded();
         }
         try {
+          if (isRoomConnected) {
+            iframeRef.current?.contentWindow?.postMessage(
+              { type: 'LOVEFLIX_SET_HOST_LOCK', locked: Boolean(!isHost && !isPickerMode) },
+              '*'
+            );
+          }
           const fsDoc = document as Document & { webkitFullscreenElement?: Element | null };
           const isFsNow = Boolean(
             isNativeFullscreenRef.current ||
@@ -703,7 +710,7 @@ export const StreamingPlayerModal: React.FC = () => {
               syncedMedia.mediaType === activePlayer.mediaType))
         ) {
           const liveSec = getLiveRoomPositionSec(syncedPlayback);
-          if (liveSec > 1.5 || syncedPlayback.paused) {
+          if (liveSec > 1.5 || syncedPlayback.paused || !isHost) {
             iframeRef.current.contentWindow.postMessage(
               {
                 type: 'LOVEFLIX_PLAYER_COMMAND',
@@ -719,7 +726,7 @@ export const StreamingPlayerModal: React.FC = () => {
         return;
       }
 
-      if (d.type === 'LOVEFLIX_PLAYER_EVENT' && isRoomConnected) {
+      if (d.type === 'LOVEFLIX_PLAYER_EVENT' && isRoomConnected && isHost) {
         const action = String(d.action || '') as ExternalPlaybackAction;
         if (action === 'play' || action === 'pause' || action === 'seek' || action === 'ratechange') {
           syncPlaybackToExternalRoom({
@@ -739,6 +746,8 @@ export const StreamingPlayerModal: React.FC = () => {
     effectiveIsPlayingIntro,
     getLiveRoomPositionSec,
     handleToggleFullscreen,
+    isHost,
+    isPickerMode,
     isRoomConnected,
     notifyIframeIntroEnded,
     syncPlaybackToExternalRoom,
@@ -793,9 +802,9 @@ export const StreamingPlayerModal: React.FC = () => {
     });
   }, [activePlayer, isRoomConnected, subscribeRemotePlayback]);
 
-  // 7. Automatically push local active player media/channel changes to connected external room
+  // 7. Automatically push local active player media/channel changes to connected external room (host only)
   useEffect(() => {
-    if (!activePlayer || !isRoomConnected || isApplyingRemoteMediaChange()) return;
+    if (!activePlayer || !isRoomConnected || !isHost || isApplyingRemoteMediaChange()) return;
 
     void syncMediaToExternalRoom({
       mediaType: activePlayer.mediaType,
@@ -814,6 +823,7 @@ export const StreamingPlayerModal: React.FC = () => {
     activePlayer?.season,
     activePlayer?.episode,
     activePlayer?.channel,
+    isHost,
     isRoomConnected,
     isApplyingRemoteMediaChange,
     syncMediaToExternalRoom,
@@ -1396,6 +1406,9 @@ export const StreamingPlayerModal: React.FC = () => {
         if (nativeWaitIntroSessionRef.current.waitIntro) {
           nativeParams.set('waitIntro', '1');
         }
+        if (isRoomConnected && !isHost && !isPickerMode) {
+          nativeParams.set('guestLocked', '1');
+        }
         const metaNow = activeMediaMetaRef.current;
         const seedItem = watchRequest?.id === activePlayer.id ? watchRequest.item : undefined;
         const fallbackSub =
@@ -1436,6 +1449,9 @@ export const StreamingPlayerModal: React.FC = () => {
         }
         if (activePlayer.channel === 1 && waitIntroFlagRef.current) {
           streamParams.set('waitIntro', '1');
+        }
+        if (isRoomConnected && !isHost && !isPickerMode) {
+          streamParams.set('guestLocked', '1');
         }
         const metaNow = activeMediaMetaRef.current;
         const seedItem = watchRequest?.id === activePlayer.id ? watchRequest.item : undefined;

@@ -107,22 +107,12 @@ export const MyFlixPage: React.FC = () => {
     requestContactChange,
     verifyContactChange,
     pushToast,
-    isDnsFlowPendingReturn,
-    setIsDnsFlowPendingReturn,
-    setShowDnsThankYouPrompt,
   } = useUserData();
 
   const { navigateToPage, openMediaDetail } = useNavigation();
 
   // Active full-screen tab
   const [activeTab, setActiveTab] = useState<FullScreenTab | null>(null);
-
-  // Auto-open DNS tab when navigating from post-registration prompt
-  useEffect(() => {
-    if (isDnsFlowPendingReturn) {
-      setActiveTab('dns');
-    }
-  }, [isDnsFlowPendingReturn]);
 
   // Search query within current full-screen tab (Minha lista, Favoritos, Histórico, etc.)
   const [tabSearchQuery, setTabSearchQuery] = useState('');
@@ -482,10 +472,6 @@ export const MyFlixPage: React.FC = () => {
   };
 
   const closeTab = () => {
-    if (activeTab === 'dns' && isDnsFlowPendingReturn) {
-      setIsDnsFlowPendingReturn(false);
-      setShowDnsThankYouPrompt(true);
-    }
     setActiveTab(null);
     setTabSearchQuery('');
   };

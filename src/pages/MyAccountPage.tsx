@@ -578,7 +578,7 @@ export const MyAccountPage: React.FC = () => {
               className="px-3.5 py-2 rounded-xl bg-[#1a1a1a] border border-white/10 text-xs font-semibold text-white focus:outline-none focus:border-white/30 cursor-pointer"
             >
               <option value="auto">Automática (Recomendada até 1080p)</option>
-              <option value="1080p">1080p Full HD (Aprimoramento máximo)</option>
+              <option value="1080p">1080p Full HD</option>
               <option value="720p">720p HD</option>
               <option value="480p">480p (Padrão)</option>
               <option value="360p">360p (Compacto)</option>
