@@ -1,10 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  Check,
   ChevronRight,
   Clapperboard,
-  Copy,
   Flame,
   Loader2,
   LogIn,
@@ -16,12 +14,18 @@ import {
   Search,
   Send,
   SkipForward,
+  Smile,
   UserRound,
   Volume2,
   VolumeX,
   X,
   Users,
 } from 'lucide-react';
+import { AnimatedEmoji, SESSAO_EMOJI_GROUPS } from '../components/AnimatedEmoji';
+import {
+  SessaoChatMessage,
+  isSessionWelcomeChatMessage,
+} from '../components/SessaoChatMessage';
 import sessaoFlixBackdrop from '../assets/images/sessao_flix_backdrop_1796593058730.jpg';
 import { useExternalRoom } from '../context/ExternalRoomContext';
 import { useNavigation } from '../context/NavigationContext';
@@ -71,10 +75,6 @@ ID DA SALA
 ❤️ Boas sessões começam com boas companhias.`;
 }
 
-function isSessionWelcomeMessage(text: string): boolean {
-  return text.startsWith('🎬 Sua sessão está pronta!\n') && text.includes('\nID DA SALA\n#');
-}
-
 export const SessaoFlixPage: React.FC = () => {
   const { route } = useNavigation();
   const { profile, pushToast, updateProfile } = useUserData();
@@ -119,6 +119,7 @@ export const SessaoFlixPage: React.FC = () => {
   const [joinError, setJoinError] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [chatInput, setChatInput] = useState('');
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Search states for "Abrir uma sala"
@@ -175,6 +176,8 @@ export const SessaoFlixPage: React.FC = () => {
   const [isIntroMuted, setIsIntroMuted] = useState(false);
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
+  const chatComposerRef = useRef<HTMLDivElement | null>(null);
   const videoStageRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const introVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -329,7 +332,7 @@ export const SessaoFlixPage: React.FC = () => {
       (m) =>
         m.peerId !== peerId &&
         m.peerId !== 'system:notice' &&
-        !isSessionWelcomeMessage(m.text) &&
+        !isSessionWelcomeChatMessage(m.text) &&
         nowMs - m.createdAtMs < 30_000
     );
 
@@ -870,6 +873,41 @@ export const SessaoFlixPage: React.FC = () => {
     }
   }, [chatMessages]);
 
+  // Close emoji picker on disconnect, outside click, or Escape
+  useEffect(() => {
+    if (!isConnected) {
+      setEmojiPickerOpen(false);
+    }
+  }, [isConnected]);
+
+  useEffect(() => {
+    if (!emojiPickerOpen) return;
+    const handlePointerDown = (ev: MouseEvent) => {
+      if (chatComposerRef.current && !chatComposerRef.current.contains(ev.target as Node)) {
+        setEmojiPickerOpen(false);
+      }
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setEmojiPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [emojiPickerOpen]);
+
+  const peersById = useMemo(() => {
+    const map = new Map<string, (typeof peers)[number]>();
+    for (const p of peers) {
+      map.set(p.peerId, p);
+    }
+    return map;
+  }, [peers]);
+
   // Handle joining existing room (strict validation: fails if room does not exist)
   const handleJoinExistingRoom = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1010,7 +1048,29 @@ export const SessaoFlixPage: React.FC = () => {
     if (!chatInput.trim()) return;
     sendChatMessage(chatInput);
     setChatInput('');
+    setEmojiPickerOpen(false);
   };
+
+  const handleInsertChatEmoji = useCallback((emoji: string) => {
+    const input = chatInputRef.current;
+    if (!input) {
+      setChatInput((prev) => prev + emoji);
+      return;
+    }
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    const nextValue = input.value.slice(0, start) + emoji + input.value.slice(end);
+    setChatInput(nextValue);
+    const nextCaret = start + emoji.length;
+    requestAnimationFrame(() => {
+      input.focus();
+      try {
+        input.setSelectionRange(nextCaret, nextCaret);
+      } catch {
+        // ignore if unsupported
+      }
+    });
+  }, []);
 
   // Switch channel inside active watch room (host-only broadcast to room)
   const handleSwitchRoomChannel = useCallback(
@@ -2336,116 +2396,118 @@ export const SessaoFlixPage: React.FC = () => {
 
             <div
               ref={chatScrollRef}
-              className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3.5 no-scrollbar"
+              className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-3.5 py-3 no-scrollbar"
             >
               {chatMessages.length === 0 ? (
-                <div className="flex h-full flex-col items-center justify-center p-6 text-center text-[#A1A1A1]/70">
-                  <p className="text-xs font-medium">O chat começa aqui.</p>
+                <div className="flex h-full flex-col items-center justify-center p-6 text-center text-white/50">
+                  <p className="text-sm font-medium">O chat começa aqui.</p>
                 </div>
               ) : (
-                chatMessages.map((msg) => {
-                  if (msg.peerId === 'system:notice') {
-                    return (
-                      <div key={msg.id} className="flex justify-center py-0.5">
-                        <span className="rounded-lg bg-white/[0.05] px-3 py-1 text-center text-[11px] font-medium text-white/70">
-                          {msg.text}
-                        </span>
-                      </div>
-                    );
-                  }
+                chatMessages.map((msg, idx) => {
+                  const isSystemOrWelcome =
+                    msg.peerId === 'system:notice' || isSessionWelcomeChatMessage(msg.text);
+                  const prevMsg = idx > 0 ? chatMessages[idx - 1] : null;
+                  const nextMsg = idx < chatMessages.length - 1 ? chatMessages[idx + 1] : null;
+                  const isPrevSameSender =
+                    !!prevMsg &&
+                    !isSystemOrWelcome &&
+                    prevMsg.peerId !== 'system:notice' &&
+                    !isSessionWelcomeChatMessage(prevMsg.text) &&
+                    prevMsg.peerId === msg.peerId &&
+                    msg.createdAtMs - prevMsg.createdAtMs < 2 * 60 * 1000;
+                  const isNextSameSender =
+                    !!nextMsg &&
+                    !isSystemOrWelcome &&
+                    nextMsg.peerId !== 'system:notice' &&
+                    !isSessionWelcomeChatMessage(nextMsg.text) &&
+                    nextMsg.peerId === msg.peerId &&
+                    nextMsg.createdAtMs - msg.createdAtMs < 2 * 60 * 1000;
 
-                  if (isSessionWelcomeMessage(msg.text)) {
-                    const [headline, intro, invitation, idLabel, idValue, closing] =
-                      msg.text.split('\n');
-                    return (
-                      <article
-                        key={msg.id}
-                        className="mx-auto w-full max-w-sm space-y-2.5 rounded-2xl border border-[#E50914]/25 bg-gradient-to-br from-[#251012] to-[#151112] p-3.5 shadow-lg shadow-black/20"
-                      >
-                        <div className="space-y-1">
-                          <h2 className="text-sm font-extrabold leading-snug text-white">{headline}</h2>
-                          <p className="text-xs leading-relaxed text-white/75">{intro}</p>
-                          <p className="text-xs leading-relaxed text-white/75">{invitation}</p>
-                        </div>
-                        <div className="rounded-xl border border-[#E50914]/25 bg-black/30 px-3 py-2">
-                          <p className="mb-0.5 text-[10px] font-bold uppercase tracking-[0.16em] text-[#FF7A83]">
-                            {idLabel}
-                          </p>
-                          <button
-                            type="button"
-                            onClick={handleCopyRoomId}
-                            className="flex w-full items-center justify-between gap-2 text-left font-mono text-base sm:text-lg font-black tracking-wide text-white hover:text-[#FF7A83]"
-                            title="Copiar ID da sala"
-                          >
-                            <span className="select-all">{idValue}</span>
-                            {copiedLink ? (
-                              <Check className="h-4 w-4 shrink-0 text-emerald-400" />
-                            ) : (
-                              <Copy className="h-4 w-4 shrink-0 text-[#E50914]" />
-                            )}
-                          </button>
-                        </div>
-                        <p className="text-xs font-semibold text-white/85">{closing}</p>
-                      </article>
-                    );
-                  }
-
-                  const isMe = msg.peerId === peerId;
                   return (
-                    <div
+                    <SessaoChatMessage
                       key={msg.id}
-                      className={`flex flex-col ${isMe ? 'items-end' : 'items-start'} space-y-0.5`}
-                    >
-                      <div className="flex items-center gap-1.5 px-1">
-                        <span
-                          className={`text-[11px] font-bold ${
-                            isMe ? 'text-[#E50914]' : 'text-white/80'
-                          }`}
-                        >
-                          {msg.name}
-                        </span>
-                        <span className="text-[9px] text-[#666666]">
-                          {new Date(msg.createdAtMs).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </span>
-                      </div>
-                      <div
-                        className={`max-w-[85%] whitespace-pre-line break-words rounded-2xl px-3.5 py-2 text-xs leading-relaxed ${
-                          isMe
-                            ? 'rounded-tr-none bg-[#E50914] text-white'
-                            : 'rounded-tl-none border border-white/[0.06] bg-[#1D1D1D] text-white/95'
-                        }`}
-                      >
-                        {msg.text}
-                      </div>
-                    </div>
+                      message={msg}
+                      isMe={msg.peerId === peerId}
+                      isFirstInGroup={!isPrevSameSender}
+                      isLastInGroup={!isNextSameSender}
+                      peer={peersById.get(msg.peerId)}
+                      copiedLink={copiedLink}
+                      onCopyRoomId={handleCopyRoomId}
+                    />
                   );
                 })
               )}
             </div>
 
-            <form
-              onSubmit={handleSendChat}
-              className="flex shrink-0 items-center gap-2 border-t border-white/[0.08] bg-[#121212] p-2.5"
+            <div
+              ref={chatComposerRef}
+              className="relative shrink-0 border-t border-white/[0.08] bg-[#111216] p-2.5"
             >
-              <input
-                type="text"
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                placeholder="Conversar na sala..."
-                className="h-10 min-w-0 flex-1 rounded-xl border border-white/10 bg-[#1C1C1C] px-3.5 text-xs text-white placeholder:text-[#A1A1A1] focus:border-[#E50914] focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={!chatInput.trim()}
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#E50914] text-white transition-transform hover:bg-[#FF253A] active:scale-95 disabled:opacity-40"
-                title="Enviar mensagem"
-              >
-                <Send className="h-4 w-4" />
-              </button>
-            </form>
+              {emojiPickerOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Selecionar emoji animado"
+                  className="absolute bottom-full left-2 right-2 z-30 mb-2 max-h-[248px] sm:max-h-[340px] overflow-y-auto rounded-2xl border border-white/15 bg-[#141418] p-2.5 shadow-[0_16px_48px_rgba(0,0,0,0.85)] no-scrollbar"
+                >
+                  <div className="space-y-2.5">
+                    {SESSAO_EMOJI_GROUPS.map((group) => (
+                      <div key={group.label}>
+                        <p className="mb-1 px-1 text-[10.5px] font-bold uppercase tracking-[0.12em] text-white/45">
+                          {group.label}
+                        </p>
+                        <div className="grid grid-cols-8 gap-0.5">
+                          {group.emojis.map((em) => (
+                            <button
+                              key={em}
+                              type="button"
+                              onClick={() => handleInsertChatEmoji(em)}
+                              aria-label={`Inserir emoji ${em}`}
+                              className="flex min-h-[44px] w-full items-center justify-center rounded-xl transition-colors hover:bg-white/[0.08] active:scale-90"
+                            >
+                              <AnimatedEmoji emoji={em} size="picker" />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <form onSubmit={handleSendChat} className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEmojiPickerOpen((prev) => !prev)}
+                  aria-expanded={emojiPickerOpen}
+                  aria-label="Abrir emojis animados"
+                  title="Emojis animados"
+                  className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition-colors active:scale-95 ${
+                    emojiPickerOpen
+                      ? 'border-[#E50914]/50 bg-[#E50914]/20 text-[#FF5E66]'
+                      : 'border-white/10 bg-[#1B1C22] text-white/75 hover:bg-white/[0.08] hover:text-white'
+                  }`}
+                >
+                  <Smile className="h-5 w-5" />
+                </button>
+                <input
+                  ref={chatInputRef}
+                  type="text"
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder="Conversar na sala..."
+                  className="h-11 min-w-0 flex-1 rounded-xl border border-white/10 bg-[#1B1C22] px-3.5 text-[14px] text-white placeholder:text-white/45 focus:border-[#E50914] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!chatInput.trim()}
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#E50914] text-white transition-transform hover:bg-[#FF253A] active:scale-95 disabled:opacity-40"
+                  title="Enviar mensagem"
+                  aria-label="Enviar mensagem"
+                >
+                  <Send className="h-4 w-4" />
+                </button>
+              </form>
+            </div>
           </section>
         </main>
 
